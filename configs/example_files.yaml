@@ -1,0 +1,34 @@
+# Two file channels paced like live cameras (loop forever). Run:
+#   PYTHONPATH=src python3 -m qsentry run -c configs/example_files.yaml --duration 30
+pipeline:
+  mode: live
+  sample_fps: 5
+  frame_age_drop_ms: 300
+  result_deadline_ms: 200
+model:
+  manifest: ../models/dfine-n-coco/manifest.json
+  precision: auto
+output:
+  dir: ../out/example_files
+  include_perf: true
+  status_interval_s: 5
+  # Live mode: results-<UTC start>-<n>.jsonl, appended, rotated and capped (defaults shown).
+  results_rotate_mb: 256
+  results_rotate_s: 3600
+  results_retain_mb: 2048
+  include_tracks: true      # det_tid / trk / trk_removed in every ok line (lines grow about 2x)
+# Multi-object tracker (MUST-03), one per channel in the inference process. Any key of
+# qsentry.track.TrackerConfig may be set; the values below are the defaults (proposals).
+tracker:
+  enabled: true
+  lost_buffer_s: 1.5        # 1..2 s: occlusions up to this long keep the id
+  high_score: 0.4
+  low_score: 0.1
+  class_groups: [[person], [bicycle, motorcycle], [car, bus, truck]]
+channels:
+  - id: file01
+    url: ../tests/data/clips/people_720p25_ippp.mp4
+    loop: true
+  - id: file02
+    url: ../tests/data/clips/people_720p25_ibbp.mp4
+    loop: true

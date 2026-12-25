@@ -1,0 +1,37 @@
+[project]
+name = "qsentry"
+version = "0.1.0.dev0"
+description = "Q-SENTRY: CPU-only CCTV detection pipeline (detection, tracking, rules, incidents, media)"
+requires-python = ">=3.13,<3.15"  # 3.13: SharedMemory(track=False); no openvino 2026.4.1 wheel for 3.15
+# Runtime dependencies and licences:
+#   openvino 2026.4.1  Apache-2.0
+#   av 19.0.2          BSD-3-Clause (the PyPI wheel bundles an FFmpeg build that includes
+#                      GPL components such as libx264: for development. A product build needs
+#                      an FFmpeg without GPL components; this project has not made one yet,
+#                      MUST-12 AC3.)
+#   numpy 2.4.6        BSD-3-Clause and other permissive licences
+#   scipy 1.18.1       BSD-3-Clause (tracker only: scipy.optimize.linear_sum_assignment; loaded by the
+#                      inference process, not by ingest workers)
+#                      (the numpy and scipy wheels bundle the GCC runtime: libgfortran, GPL-3.0 with
+#                      the GCC exception, and libquadmath, LGPL-2.1)
+#   PyYAML             MIT
+dependencies = [
+    "openvino==2026.4.1",
+    "av==19.0.2",
+    "numpy==2.4.6",
+    "scipy==1.18.1",
+    "PyYAML>=6.0",
+]
+
+[project.scripts]
+qsentry = "qsentry.cli:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+"qsentry.eval" = ["example_gt.json"]  # the evaluation harness's ground-truth example (qsentry.eval.EXAMPLE_GT)

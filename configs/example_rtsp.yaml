@@ -1,0 +1,19 @@
+# RTSP cameras. Start the simulated camera first:
+#   python3 tools/rtsp_sim_camera.py --file tests/data/clips/people_720p25_ippp.mp4 --port 8554 --user operator --password change-me
+# then:
+#   PYTHONPATH=src python3 -m qsentry run -c configs/example_rtsp.yaml --duration 30
+pipeline:
+  mode: live
+model:
+  manifest: ../models/dfine-n-coco/manifest.json
+output:
+  dir: ../out/example_rtsp
+rtsp:
+  timeout_s: 5
+  backoff_initial_s: 1
+  backoff_max_s: 30
+channels:
+  - id: cam01
+    url: rtsp://operator:change-me@127.0.0.1:8554/cam01
+  - id: cam02
+    url: rtsp://operator:change-me@127.0.0.1:8554/cam02

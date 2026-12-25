@@ -1,0 +1,19 @@
+# File input in video-clock mode (MUST-13 AC2): as fast as possible, PTS-based time,
+# no overload drops (ingest waits for a free slot), one fresh results.jsonl per run whose
+# per-channel line sequences are identical across runs (lines of different channels interleave
+# in completion order, so compare per channel). The tracker fields (det_tid, trk, trk_removed)
+# derive from detections and PTS only and are part of that reproducible output; so is a run with
+# pipeline.ingest_workers > 0 (the same lines as the single-process run).
+pipeline:
+  mode: video
+model:
+  manifest: ../models/dfine-n-coco/manifest.json
+output:
+  dir: ../out/example_video_clock
+channels:
+  - id: eval01
+    url: ../tests/data/clips/people_720p25_ibbp.mp4
+    pacing: asap
+  - id: eval02
+    url: ../tests/data/clips/people_720p2997_ippp.mp4
+    pacing: asap

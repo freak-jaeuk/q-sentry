@@ -1,0 +1,55 @@
+{
+ "version": 1,
+ "clips": [
+  {
+   "channel": "clip001",
+   "source": "example: day, near; one intrusion and one loitering",
+   "duration_s": 60.0,
+   "conditions": {"time": "day", "weather": "clear", "distance": "near"},
+   "events": [
+    {
+     "id": "clip001-intrusion-1",
+     "type": "intrusion",
+     "zone": "fence",
+     "t_on": 12.4,
+     "t_off": 18.0,
+     "boxes": [
+      {"t": 10.4, "box": [100, 200, 160, 380]},
+      {"t": 14.4, "box": [300, 210, 362, 392]},
+      {"t": 22.4, "box": [620, 220, 684, 404]}
+     ]
+    },
+    {
+     "id": "clip001-loitering-1",
+     "type": "loitering",
+     "zone": "gate",
+     "onset_t": 30.0,
+     "t_on": 40.0,
+     "t_off": 55.0,
+     "x_note": "t_on = zone entry (onset_t) + T, T = 10 s",
+     "boxes": [
+      {"t": 30.0, "box": [800, 300, 860, 480]},
+      {"t": 55.0, "box": [820, 300, 880, 480]}
+     ]
+    }
+   ]
+  },
+  {
+   "channel": "clip002",
+   "source": "example: night IR, rain, far; event-free footage",
+   "duration_s": 180.0,
+   "normal": true,
+   "conditions": {"time": "night_ir", "weather": "rain", "distance": "far"},
+   "ignore": [
+    {"t0": 70.0, "t1": 80.0, "note": "review: a real person crossed the fence; alarm not counted"}
+   ]
+  },
+  {
+   "channel": "clip003",
+   "source": "example: day, event-free (hard negative: people walk past the zone)",
+   "duration_s": 60.0,
+   "normal": true,
+   "conditions": {"time": "day"}
+  }
+ ]
+}

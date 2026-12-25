@@ -1,0 +1,48 @@
+__pycache__/
+*.pyc
+*.egg-info/
+.venv/
+venv/
+build/
+dist/
+# run output (snapshots, clips, results, status files): never commit camera footage
+out/
+*.jsonl
+status.json
+legal_hold.json
+*.tmp
+*.mp4
+*.mkv
+*.avi
+*.jpg
+*.jpeg
+*.png
+!/tests/data/clips/people_720p*.mp4
+!/tests/data/golden/000000*.jpg
+# site settings hold camera addresses and passwords: only the examples are kept
+/configs/*
+!/configs/example_*.yaml
+/*.yaml
+/*.yml
+*.local.yaml
+# keys
+.env
+.env.*
+*.env
+*.key
+*.pem
+*.p12
+*.pfx
+id_rsa*
+id_ed25519*
+# private documents, local analysis data, local tool settings
+/analysis/
+/docs/
+*.docx
+*.hwp
+*.hwpx
+*.pdf
+*.pptx
+*.xlsx
+.vscode/
+.idea/

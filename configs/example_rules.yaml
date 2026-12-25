@@ -1,0 +1,91 @@
+# Rules, incidents, snapshots and clips (MUST-04, MUST-05 AC2, MUST-06; design 14~17장).
+# Every number is a proposal (제안값) to be re-tuned on the evaluation set (MUST-04 AC5/AC6).
+#
+#   PYTHONPATH=src python3 -m qsentry run -c configs/example_rules.yaml
+#
+# The zones, the line and the rules fit the people test clip (1280x720, 8 s): people enter the
+# 'entry' zone from the right from 2.4 s on, the tall person walks along the bottom border through
+# 'front', and the people from the right cross 'door' leftwards (b_to_a) at about 6 s.
+# Outputs in output.dir: results.jsonl, candidates.jsonl, events.jsonl, media/ (snapshots, clips,
+# destruction_log.jsonl), status.json.
+
+pipeline:
+  mode: video               # video-clock mode: reproducible per channel (MUST-13 AC2)
+  ingest_workers: 0         # 2: the same outputs from two ingest worker processes
+output:
+  dir: ../out/example_rules
+
+tracker:
+  enabled: true
+  dedup_iou: 0.9            # same-group duplicate boxes (car + truck on one vehicle) suppressed before
+                            # the tracker and in rule counts; 0 = off. results.jsonl "dets" unchanged
+
+schedules:                  # referenced by rules; Asia/Seoul unless tz says otherwise
+  night:
+    daily: ["22:00-06:00"]  # crosses midnight: belongs to the day it starts
+    weekly: {sat: ["00:00-24:00"], sun: ["00:00-24:00"]}
+    holidays: ["2027-01-01"]
+    holiday_ranges: ["00:00-24:00"]
+
+events:                     # incident layer (qsentry.events.config)
+  merge_window_s: 30        # cooldown after an incident's last candidate: candidates reopen it
+  release_s: 5              # condition observed false this long: the incident ends
+  confirm_s: 0
+  renotify_s: 0
+  renotify_new_person: false
+  max_alarms_per_hour: 60   # per channel, 0 = no cap; an incident that begins over the cap never alarms
+  snapshot: true            # a snapshot and a clip with the first alarm of an incident; a re-notification asks only for new evidence (<event_id>_<n>_snapshot.jpg / _<n>_clip.mp4)
+  clip: true
+  clip_pre_s: 10            # MUST-06 AC1
+  clip_post_s: 20
+  rule_overrides:           # per rule id, or "<channel>/<rule id>"
+    cross-door:
+      release_s: 2
+
+media:                      # qsentry.media.config
+  enabled: true
+  dir: ""                   # "" = <output.dir>/media
+  jpeg_quality: 85
+  retention_days: 30        # MUST-06 AC4; the site policy takes precedence
+  legal_hold_file: legal_hold.json          # in the media dir: {"event_ids": [...], "paths": [...]}; created empty with a new media dir; must exist, or retention deletes nothing
+  destruction_log: destruction_log.jsonl
+  min_free_mb: 1024         # below this free space new media is skipped (detection never stops)
+  sweep_interval_s: 3600    # retention sweep at start and then this often
+
+channels:
+  - id: cam01
+    url: ../tests/data/clips/people_720p25_ippp.mp4
+    pacing: asap
+    ring_seconds: 10        # raised automatically to clip_pre_s + confirm_s + margin + GOP while media is on
+    video_start: "2027-01-04T21:59:57+09:00"   # video-clock mode: wall time of PTS 0; "night" arms at 3 s
+    zones:
+      - id: entry
+        polygon: [[0.8, 0.35], [1.0, 0.35], [1.0, 0.6], [0.8, 0.6]]   # normalized x, y
+        anchor: bottom_center
+        classes: [person]
+      - id: front
+        polygon: [[0.55, 0.8], [0.95, 0.8], [0.95, 1.0], [0.55, 1.0]] # drawn to the bottom border
+    lines:
+      - id: door
+        points: [[0.9, 0.3], [0.9, 0.65]]   # side A is on the right of the arrow first -> last
+        band: 0.02
+        band_min_h: 0.05          # band floor in box heights: half-width max(band x line length, band_min_h x box height); 0 = length-only band (P2D-05)
+    rules:
+      - id: intr-entry
+        type: intrusion
+        zone: entry
+        trigger: id_free    # 2 of the last 3 observed samples (MUST-04 AC1); track | both
+        severity: 4
+      - id: intr-entry-night
+        type: intrusion
+        zone: entry
+        trigger: track
+        schedule: night     # armed 22:00-06:00, weekends and the holiday only
+      - id: loit-front
+        type: loitering
+        zone: front
+        dwell_s: 10         # T (MUST-04 AC2)
+      - id: cross-door
+        type: line_crossing
+        line: door
+        direction: b_to_a   # any | a_to_b | b_to_a

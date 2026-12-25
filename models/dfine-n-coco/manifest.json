@@ -1,0 +1,51 @@
+{
+  "model_id": "dfine-n-coco",
+  "version": "1.0.0",
+  "decoder": "dfine",
+  "source": {
+    "repo": "https://github.com/Peterande/D-FINE",
+    "commit": "956d1709314c2c6a4df6f34de232054578a7449f",
+    "config": "configs/dfine/dfine_hgnetv2_n_coco.yml",
+    "code_license": "Apache-2.0",
+    "copyright": "Copyright (c) 2024 The D-FINE Authors. All Rights Reserved. Modified from RT-DETR (https://github.com/lyuwenyu/RT-DETR), Copyright (c) 2023 lyuwenyu. All Rights Reserved.",
+    "weights_url": "https://github.com/Peterande/storage/releases/download/dfinev1.0/dfine_n_coco.pth",
+    "weights_sha256": "41973938d2784d38a9836990d805b8392855ebf611aba55f0f7add90e110744c",
+    "weights_license": "Apache-2.0 (Peterande/storage tag dfinev1.0) and MIT (tag dfinev1); both notices shipped",
+    "export": "ONNX opset 17 from the official deploy model, converted to OpenVINO IR 2026.4.1 (2026-11-26)"
+  },
+  "training_data": [
+    {"name": "COCO train2017", "license": "annotations CC BY 4.0; images under Flickr terms", "note": "HGNetv2-B0 backbone pretrained with SSLD on ImageNet"}
+  ],
+  "licences": [
+    "LICENSES/D-FINE_code_Apache-2.0.txt",
+    "LICENSES/D-FINE_weights_tag-dfinev1.0_Apache-2.0.txt",
+    "LICENSES/D-FINE_weights_tag-dfinev1_MIT.txt",
+    "LICENSES/RT-DETR_code_Apache-2.0.txt"
+  ],
+  "preprocess": {
+    "size_hw": [640, 640],
+    "resize": "stretch",
+    "interpolation": "bilinear",
+    "color": "RGB",
+    "scale": 255.0,
+    "mean": null,
+    "std": null,
+    "model_layout": "NCHW"
+  },
+  "input_names": {"image": "images", "orig_size": "orig_target_sizes"},
+  "output_names": {"labels": "labels", "boxes": "boxes", "scores": "scores"},
+  "class_map": {"0": "person", "1": "bicycle", "2": "car", "3": "motorcycle", "5": "bus", "7": "truck"},
+  "default_thresholds": {"person": 0.35, "bicycle": 0.35, "car": 0.35, "motorcycle": 0.35, "bus": 0.35, "truck": 0.35},
+  "default_thresholds_note": "Proposal, not validated on CCTV footage. To be set from the MUST-02 AC8 validation set.",
+  "max_detections": 100,
+  "nms": null,
+  "validated": {
+    "bf16": {"coco_val2017_ap": 42.25, "person_ap": 52.21, "note": "5000 images, PIL bilinear resize"},
+    "f32": {"coco_val2017_ap": 42.80, "note": "equals the official 42.8"}
+  },
+  "min_openvino": "2026.4",
+  "files": {
+    "model.xml": "296e3cbea45cad8d5c4b19bdbd6ac6cc85958ff1d9e72ea96f69215dca43364e",
+    "model.bin": "6b5eea3b0c91bedb0cd4c77da2fbd62d57cfebc97f542dcd8dd7c1168605622c"
+  }
+}

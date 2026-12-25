@@ -1,0 +1,2 @@
+# Never convert line ends: the program checks the hashes of the model files.
+* -text
