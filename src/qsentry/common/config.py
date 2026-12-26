@@ -546,6 +546,9 @@ def parse_config(raw: dict[str, Any], base_dir: Path | str = ".") -> AppConfig:
             raise ConfigError(f"channels[{i}] must be a mapping")
         item = dict(item)
         rules_raw = {k: item.pop(k) for k in ("zones", "lines", "rules") if k in item}
+        if any(v is None and k not in ChannelConfig.__dataclass_fields__ for k, v in item.items()):
+            raise ConfigError(f"channels[{i}]: an unknown key without a value (not shown, it may be a piece of a URL). "
+                              f"Between '{{' and '}}' put a space after 'url:' and the URL in quotes: a ',' ends it")
         ch = _build(ChannelConfig, item, f"channels[{i}]")
         check_url(ch.url, f"channels[{i}].url", base_dir)
         if "://" not in ch.url or ch.url.lower().startswith("file://"):
@@ -626,25 +629,28 @@ def check_url(url: str, where: str, base_dir: Path | str) -> None:
             raise ConfigError(f"{where}: a camera URL starts with rtsp://, rtsps:// or http://")
         return
     cut, port_ok = cut_credential(url), True
-    # urlsplit refuses a raw '[' in a password, FFmpeg opens such an http URL: http is checked only without an '@'
-    schemes = ("rtsp://", "rtsps://") if "@" in url else ("rtsp://", "rtsps://", "http://", "https://")
-    if url.lower().startswith(schemes):
+    # urlsplit refuses a raw '[' in a password, FFmpeg opens such an http URL: http is checked only without a login
+    has_login = re.match(r"[^/]*//[^/?#]*@", url)
+    if url.lower().startswith(("rtsp://", "rtsps://") if has_login else ("rtsp://", "rtsps://", "http://", "https://")):
         try:
             urlsplit(url).port
         except ValueError:
             port_ok = False
     if "@" not in url and re.match(r"(?i)(?:rtsp|http)s?://[^/?]*#", url):
         port_ok = False  # '#' typed for the '@': a password of digits reads as a port
-    hint = ("Write '/', '?', '#' and '@' in a user name or password as %2F, %3F, %23 and %40. If the '@' belongs to the "
-            "path, give the camera's IP address instead of its name")
+    hint = ("Write '/', '?', '#', '@' and '=' in a user name or password as %2F, %3F, %23, %40 and %3D. If the '@' "
+            "belongs to the path and no password stands in the path before it, give the camera's IP address instead of "
+            "its name")
     if cut and (cut[2] or not port_ok):
         raise ConfigError(f"{where}: the user name or password holds a raw '/', '?' or '#', which ends the address "
-                          f"there. {hint}")
+                          f"there{'' if cut[2] else ', or the port is invalid'}. {hint}")
     if not port_ok:
-        raise ConfigError(f"{where}: invalid port")
+        raise ConfigError(f"{where}: invalid port. Check also the '@' after the password, and write '[' and ']' in a "
+                          f"password as %5B and %5D")
     if cut:
-        log.warning("%s: an '@' follows the address, so logs and status show this URL only from that '@' on: a raw "
-                    "'/', '?' or '#' in the user name or password may have ended the address early. %s", where, hint)
+        log.warning("%s: logs and status hide this URL from its address to the path after its last '@'. An '@' follows "
+                    "a '/', '?', '#' or a text such as 'pass=', so it may end the user name and password or belong to "
+                    "the path. %s", where, hint)
 
 
 def _tracker_config(section: Any) -> tuple[TrackerConfig, bool]:

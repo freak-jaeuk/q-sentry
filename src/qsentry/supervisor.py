@@ -157,7 +157,7 @@ def _int64(text: str) -> int:
 def _shown(value: object) -> str:
     """A report value (or a channel key) as a rejection reason shows it: a string masked and cut
     to 24 characters before it is quoted (quoting escapes a backslash or a control character, so a
-    registered password holding one would no longer match the mask); a number, a boolean or None as
+    registered password holding one might no longer match the mask); a number, a boolean or None as
     written (masked, cut to 24 characters); anything else (a list, an object) by its type name only."""
     if isinstance(value, str):
         return repr(mask_capped(value, 24))

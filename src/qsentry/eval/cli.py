@@ -59,7 +59,7 @@ import sys
 import traceback
 from typing import Any, Sequence
 
-from ..common.masking import mask_text, safe_exc
+from ..common.masking import mask_text, register_url_secrets, safe_exc
 from .gt import DIRECTIONS, ID_RE, TYPE_KEY_TEXT, GtError, is_type_key, load_gt
 from .inputs import MAX_BAD_LISTED, InputError, read_run, read_status
 from .matching import PROFILES, EvalConfig, Targets, evaluate, parse_mapping
@@ -241,8 +241,11 @@ def mask_strings(obj: Any) -> Any:
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
+    argv = list(sys.argv[1:] if argv is None else argv)
+    for arg in argv:  # an error text may quote a camera URL typed in the wrong place
+        register_url_secrets(arg)
     try:
-        args = parser.parse_args(_join_signed_values(list(sys.argv[1:] if argv is None else argv)))
+        args = parser.parse_args(_join_signed_values(argv))
     except _UsageError as exc:
         print(f"{parser.prog}: error: {mask_text(str(exc))}", file=sys.stderr)
         return 2

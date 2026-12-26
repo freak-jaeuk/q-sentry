@@ -28,6 +28,7 @@ results from another process, media lines).
 from __future__ import annotations
 
 import ipaddress
+import json
 import logging
 import re
 import threading
@@ -70,19 +71,25 @@ def register_secret(secret: str | None) -> None:
 
 
 def host_is_address(text: str) -> bool:
-    """Whether the host in ``[user[:password]@]host[:port][/path]`` is an IP address or localhost."""
+    """Whether the host in ``[user[:password]@]host[:port][/path]`` is an IP address or localhost. Four numbers
+    of up to three digits count as an address even where it is mistyped (192.168.1.500, 192.168.010.5)."""
     host = _SEPARATOR_RE.split(text, maxsplit=1)[0].rpartition("@")[2]
     host = host[1:].partition("]")[0] if host.startswith("[") else host.partition(":")[0]
     try:
         ipaddress.ip_address(host)
     except ValueError:
-        return host.lower() == "localhost"
+        return host.lower() == "localhost" or re.fullmatch(r"(?:\d{1,3}\.){3}\d{1,3}", host) is not None
     return True
 
 
+def _blank_values(url: str) -> str:
+    """The same text, as long as before, with blanks for the values of password-like parameters."""
+    return _PARAM_RE.sub(lambda m: m["key"] + " " * len(m["val"]), url)
+
+
 def cut_credential(url: str) -> tuple[int, int, bool] | None:
-    """The user name and password of a URL in which a raw '/', '?' or '#' cuts them, as (start, at, certain):
-    ``url[start:at]`` is the credential and ``url[at]`` the '@' before the real address. None for other URLs.
+    """The user name and password of a URL in which a raw '/', '?' or '#' cuts them, as (start, end, certain):
+    ``url[start:end]``, from the login through the real address, is to be hidden. None for other URLs.
 
     Such a character ends the address part early: ``rtsp://admin:12/ab@cam/s`` reads as the host 'admin'
     with port 12, ``rtsp://admin:p@ss/ab@cam/s`` as the host 'ss', and what follows as a path. The sign of it
@@ -96,36 +103,68 @@ def cut_credential(url: str) -> tuple[int, int, bool] | None:
 
     Otherwise the text up to the last '@' is taken for the credential, although a valid URL such as
     ``rtsp://cam1:554/stream@1`` looks the same: a hidden host name costs less than a visible password.
+    So it is, whatever the host, where an '@' stands in the value of a password-like parameter before any '/' after
+    a '://': in ``http://cam1?token=P@SS`` the pattern for the user information would end at that '@' and leave 'SS'.
+
+    The hidden text is registered too. It ends at the first '/', '?' or '#' after the last '@' of the URL, outside
+    the value of a password-like parameter. Ended at the '@', it would leave the end of a password in clear:
+
+    * of the value in ``http://cam1:80/v?user=ann@corp&password=x@y``;
+    * of 'x@y' in ``http://cam1:80/v?user=ann&p=x@y``, where only another camera's login tells that it is a password;
+    * of another camera of the same server, ``rtsp://cam1:554/stream2?pass=x@y``: ``cam1:554/stream``, registered for
+      ``rtsp://cam1:554/stream@1``, takes the '/' with it, and the user information then runs to the '@'.
+
     ``certain`` tells that something before the '@' looks like a password and that an IP address or localhost
-    follows an '@' outside such a value. Of a URL inside another one (``rtsp://relay/rtsp://...``) the inner
-    one is examined."""
-    bare = _PARAM_RE.sub(lambda m: m["key"] + " " * len(m["val"]), url)  # the same length, values blanked
-    at = url.rfind("@")
-    if not host_is_address(url[at + 1:]):
-        at = bare.rfind("@")
-    start = url.rfind("://", 0, max(at, 0)) + 3
-    if start < 3 or url.lower().startswith("file://"):
+    follows it, the last '@' outside such a value. Of a URL inside another one both are examined, and the hidden
+    text begins at the outermost such login: ``rtsp://admin:12/ab@relay/rtsp://op:12/cd@cam/s``."""
+    if url.lower().startswith("file://"):
         return None
-    address = _SEPARATOR_RE.split(url[start:], maxsplit=1)[0]
-    login, to_address = ":" in bare[start:at] or "@" in address, host_is_address(url[at + 1:])
-    if at < start + len(address) or host_is_address(address) or not (login or to_address):
+    bare = _blank_values(url)
+    last, stop, found, certain = url.rfind("@"), len(url), None, False
+    while True:
+        at = url.rfind("@", 0, stop)
+        if not host_is_address(url[at + 1:stop]):
+            at = bare.rfind("@", 0, stop)
+        start = url.rfind("://", 0, max(at, 0)) + 3
+        if start < 3:
+            break
+        address = _SEPARATOR_RE.split(url[start:stop], maxsplit=1)[0]
+        login, to_address = ":" in bare[start:at] or "@" in address, host_is_address(url[at + 1:stop])
+        if at >= start + len(address) and not host_is_address(address) and (login or to_address):
+            found, certain = start, certain or login and to_address and bare[at] == "@"
+        stop = start - 3  # the URL around this one
+    for m in re.finditer(r"(?<=://)[^/]+", url[:found]):
+        # not where the URL is itself such a value: that is hidden to its end
+        if url.count("@", *m.span()) > bare.count("@", *m.span()) and bare[m.start() - 1] == "/":
+            found = m.start()
+            break
+    if found is None:
         return None
-    return start, at, login and to_address and bare[at] == "@"
+    end = last + 1 + len(_SEPARATOR_RE.split(bare[last + 1:], maxsplit=1)[0])
+    return found, end, certain
 
 
 def register_url_secrets(url: str) -> None:
-    """Register the password embedded in a URL; where a raw separator may cut it, the whole credential too.
-    Also as ``repr`` writes them, because PyAV quotes the URL that way in its error texts: with a backslash
-    before a backslash and, if the URL holds both kinds of quotes, before a "'"."""
+    """Register the passwords of the logins in a URL. Also of a URL inside a relay's one or with a mistyped scheme
+    (``rtsp:/user:password@...``), if no '=' or '%3D' stands in such a login. Where a raw separator may cut a login,
+    the login and the address behind it are registered too; after a '://' also the whole login, where white space or
+    a quote, at which the pattern stops, stands in it. Each also as ``repr`` and JSON write it: PyAV quotes the URL
+    as ``repr`` does in its error texts, with a backslash before a backslash and, if the URL holds both kinds of
+    quotes, before a "'"."""
     secrets = [url[cut[0]:cut[1]]] if (cut := cut_credential(url)) else []
-    try:
-        parts = urlsplit(url)
-        login = parts.netloc.rpartition("@")[0]
-        secrets += [parts.password, login if re.search(r"[\s'\"]", login) else None]  # the pattern stops there
-    except ValueError:
-        pass
+    own = url.find("://") + 3
+    for m in re.finditer(r"(?<=[:/]/)[^/?#]+", url):  # not with urlsplit, which refuses a raw '[' in a password
+        run = m[0]
+        if m.start() != own:  # elsewhere a '=' belongs to a parameter, and an '@' behind it to the value:
+            # http://nvr/get?url=http://192.0.2.10:8080&user=admin&p=x@y, http://cam1/v?t=10:/20:30&password=x@y
+            run = re.split("=|%3[Dd]", run, maxsplit=1)[0]
+        login = run.rpartition("@")[0]
+        secrets.append(login.partition(":")[2])
+        if url.startswith("://", m.start() - 3) and re.search(r"[\s'\"]", login):
+            secrets.append(login)
     for secret in filter(None, secrets):
-        for form in (secret, repr(secret)[1:-1], repr(secret + '"')[1:-2]):
+        for form in (secret, repr(secret)[1:-1], repr(secret + '"')[1:-2], json.dumps(secret)[1:-1],
+                     json.dumps(secret, ensure_ascii=False)[1:-1]):
             register_secret(form)
 
 
