@@ -22,7 +22,7 @@ Threads
   With no clip recording on the channel it returns after one dict lookup and two attribute reads.
   Otherwise it appends the packet to the bounded buffer of each clip of the channel; in live mode
   a full buffer ends that clip (TRUNCATED, ``buffer_overflows``) instead of blocking.
-* ``end_stream(channel_idx)``: the channel thread, when its timeline ends (an RTSP segment ends
+* ``end_stream(channel_idx)``: the channel thread, when its timeline ends (a camera segment ends
   before a reconnect, a file that does not loop ends). Clips of the channel end TRUNCATED.
 * the media thread: decoding, muxing and all disk I/O, and in live mode the ring copies. Nothing
   here blocks a channel thread or the emit thread on the disk (MUST-06 AC5).
@@ -36,7 +36,7 @@ pre-roll has the ring margin). ``stats()`` reports ``queued_by_channel`` and ``r
 snapshot's final result, a clip's GENERATING or its final result when it ends before).
 
 Timelines: a request refers to one timeline of its channel's ring, the ring ``generation`` (how
-often the ring was emptied: an RTSP reconnect, a timeline jump). ``request`` resolves it on the
+often the ring was emptied: a camera's reconnect, a timeline jump). ``request`` resolves it on the
 caller's thread: ``ring.generation_of(req.seq)`` (``MediaRequest.seq`` names the alarm's evidence
 sample, which the channel runner marked with the generation of its packet), or the generation the
 ring has at that moment when that is unknown (no ``seq``, or not marked). The request is then cut

@@ -9,7 +9,7 @@ Per process that owns packet rings::
     media.start()
     # channel thread: per segment  version = registry.publish(StreamParams.from_stream(stream))
     #                 per packet   ring.push(rp := RingPacket(..., params_version=version)); media.tap(idx, rp, version)
-    #                 timeline end media.end_stream(idx)   (RTSP segment end, end of a non-looping file)
+    #                 timeline end media.end_stream(idx)   (camera segment end, end of a non-looping file)
     # emit thread (events layer): media.request(req); media.poll_results()
     # shutdown: media.close() after the channels and the engine stopped, before events.stop()
     # housekeeper: RetentionSweeper(cfg.root(output_dir), ...).sweep()  (scheduled by the integrator)

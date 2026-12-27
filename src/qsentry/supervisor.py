@@ -34,7 +34,7 @@ they report:
 * Feedback (live mode): once per second each worker gets its channels' inference-side outcomes,
   which its analysis-rate control needs (MUST-08 AC3); in several FEEDBACK records when one
   would exceed ``MAX_REPORT_BYTES`` (very many channels per worker).
-* Restart (live mode; minimal supervision): a worker with a never-ending channel (RTSP or a
+* Restart (live mode; minimal supervision): a worker with a never-ending channel (a camera or a
   looping file) that exits while the pipeline runs is started again after 1, 2, 4 ... 30 s (1 s
   again after a process that ran 60 s). Its channels show ``worker_lost`` meanwhile. The new
   process continues every channel's sequence numbers after the last one the consumer received,
@@ -238,11 +238,12 @@ def _proc_cpu_s(pid: int) -> float | None:
 
 
 class _Worker:
-    def __init__(self, worker_id: int, channels: list[tuple[int, ChannelConfig]], n_slots: int) -> None:
+    def __init__(self, worker_id: int, channels: list[tuple[int, ChannelConfig]], n_slots: int,
+                 live: bool) -> None:
         self.worker_id = worker_id
         self.channels = channels
         self.n_slots = n_slots
-        self.never_ending = any(ch.is_rtsp or ch.loop for _, ch in channels)
+        self.never_ending = any(ch.is_camera(live) or ch.loop for _, ch in channels)
         self.proc: subprocess.Popen | None = None
         self.pid: int | None = None
         self.state = "new"  # starting | running | exited | restarting | finished | failed | stopped
@@ -295,7 +296,7 @@ class IngestWorkers:
             lo, hi = w * len(channels) // n, (w + 1) * len(channels) // n
             group = [(i, channels[i]) for i in range(lo, hi)]
             slots = min(MAX_SLOTS, cfg.pipeline.transport_slots or max(16, 4 * len(group)))
-            self.workers.append(_Worker(w, group, slots))
+            self.workers.append(_Worker(w, group, slots, self.live))
         self._by_channel = {idx: w for w in self.workers for idx, _ in w.channels}
         # Before any worker runs: a connection may publish only for its worker's channels (P2D-13).
         consumer.set_channel_owners({idx: w.worker_id for idx, w in self._by_channel.items()})

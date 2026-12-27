@@ -3,7 +3,7 @@
 CCTV 영상을 CPU만으로 분석해 침입·배회·선 통과를 찾고, 사건 기록과 스냅샷·클립을 남기는 파이썬 소프트웨어다.
 **개발 중인 판이며, 실제 현장 영상으로 검증하지 않았다.**
 
-*English summary: Q-SENTRY is a CPU-only CCTV analytics pipeline in Python: RTSP/file ingest, D-FINE-N detection on
+*English summary: Q-SENTRY is a CPU-only CCTV analytics pipeline in Python: camera (RTSP, HTTP) and file ingest, D-FINE-N detection on
 OpenVINO, tracking, zone and line rules, incidents, snapshots and clips. This is a development version. It has not
 been validated on real CCTV footage. No licence has been chosen for the code yet: GitHub's Terms of Service let you
 view and fork this repository on GitHub; any other use, modification or distribution of the code needs the copyright
@@ -11,7 +11,7 @@ holder's permission. The detector model (Apache-2.0, MIT) and the test photos (C
 
 ## 하는 일
 
-- **수집**: RTSP(TCP)와 파일을 읽는다. 연결이 끊기거나 카메라가 멈추면 다시 연결한다. `http://` 주소는 파일처럼 다루므로 연결이 끊기면 그 채널이 끝난다.
+- **수집**: RTSP(TCP) 카메라, `http://` 등 그 밖의 네트워크 카메라(MJPEG, MPEG-TS, FLV, MP4, HLS, B-프레임이 없는 원시 H.264·H.265), 파일을 읽는다. 카메라는 연결이 끊기거나 멈추면 다시 연결한다. RTSP와 HTTP 카메라는 모의 카메라로만 시험했고(모의 카메라는 H.265를 보내지 않는다), 그 밖의 종류(`rtmp://`, `udp://` 등)는 시험하지 않았다.
 - **탐지**: COCO로 학습된 D-FINE-N 모델을 OpenVINO로 CPU에서 돌린다. 사람, 자전거, 오토바이, 자동차, 버스, 트럭을 찾는다.
 - **추적**: 채널마다 물체에 번호를 붙여 이어 간다.
 - **규칙**: 구역, 선, 시간표를 정해 침입, 배회, 선 통과를 판정한다.
@@ -59,8 +59,16 @@ python3 -m qsentry run -c configs/example_rtsp.yaml --duration 30
 
 - 사용자 이름이나 비밀번호에 `/`, `?`, `#`, `@`, `%`, `[`, `]`가 있으면 `%2F`, `%3F`, `%23`, `%40`, `%25`, `%5B`, `%5D`로 바꿔 적는다. 예: 비밀번호가 `a/b@1`이면 `rtsp://admin:a%2Fb%401@192.0.2.10/stream1`. 이름과 비밀번호 사이의 `:`와 주소 앞의 `@`는 그대로 둔다.
 - 로그, 상태 파일, 오류 문구에서는 주소의 로그인 정보와 `password=` 같은 매개변수의 값을 `***`로 가린다. 모든 형식을 알아보지는 못한다. 매개변수 이름이 `p`이거나, 로그인 정보가 경로에 `/이름:비밀번호/`로 들어 있거나, 녹화기가 만든 주소처럼 비밀 열쇠가 이름 없이 경로에 들어 있거나, 값 안에 `&`, `;`, 공백, 따옴표가 있으면 가려지지 않는 부분이 생길 수 있다. 주소를 잘못 쳤을 때도 그럴 수 있다. 로그를 밖으로 보내기 전에 확인한다.
-- `python3 -m qsentry probe <주소>`처럼 명령줄에 적은 주소는 실행하는 동안 같은 컴퓨터의 다른 사용자에게도 보일 수 있다.
+- 스트림 정보를 보는 `python3 -m qsentry probe <주소>`는 비밀번호가 든 주소를 받지 않는다(위에 적은 대로 알아보지 못하는 형식은 막지 못한다). 명령줄은 실행하는 동안 같은 컴퓨터의 다른 사용자에게도 보이기 때문이다. 비밀번호가 든 주소는 `python3 -m qsentry probe -`를 실행해 입력하거나(화면에 보이지 않는다), `python3 -m qsentry probe -c <설정 파일> --channel <채널>`로 설정에 적은 것을 쓴다.
 - 현장 설정 파일에는 비밀번호가 들어간다. 저장소에 올리지 않도록 `.gitignore`가 `configs/`에서 `example_*.yaml`만 남기고 모두 제외한다.
+
+## 카메라 연결
+
+- 실시간 모드(`pipeline.mode: live`, 기본값)에서는 `loop: true`를 적지 않은 네트워크 주소를 모두 카메라로 본다. 카메라가 없거나 비밀번호가 틀려도 실행은 끝나지 않고 계속 다시 연결한다. 로그인에 여러 번 실패하면 계정을 잠그는 카메라가 있으므로, 먼저 `probe`로 확인한다.
+- 웹 서버에 있는 녹화 파일도 카메라로 보므로, 끝나면 처음부터 다시 읽는다(HLS로 된 녹화는 열지 않는다). 한 번만 분석하려면 내려받아서 파일 경로를 적는다. 카메라의 주소는 정지 사진이 아니라 영상을 보내는 것을 적는다.
+- 기다리는 시간과 다시 연결하는 간격은 RTSP가 아닌 카메라도 설정의 `rtsp:`에서 정한다. 그림을 2초에 한 장보다 드물게 보내는 카메라가 있으면 `timeout_s`(기본 5초)를 그림 간격의 2.5배 이상으로 늘린다.
+- `https://`와 `rtsps://`로 연결할 때는 카메라의 인증서를 확인하며, 확인을 끄는 설정은 없다. 위 안내대로 설치한 PyAV는 믿을 인증서를 `/etc/pki/tls/cert.pem`에서만 읽는다. 이 파일로 확인되지 않는 인증서(카메라가 스스로 서명한 것 등)를 쓰는 카메라는 열리지 않고, 로그에 `Peer certificate failed verification`이 남는다. 이 파일이 없는 리눅스(데비안·우분투 등)에서는 어떤 인증서로도 열리지 않으므로 먼저 만들어 둔다. 예를 들어 `/etc/ssl/certs/ca-certificates.crt`를 가리키는 링크로 만든다.
+- HLS 카메라는 영상을 몇 초짜리 구간으로 나누어 내보내므로, 사건에 적히는 시각이 실제보다 구간 길이의 1~2배쯤 늦다. 연결 직후에는 3~4배까지 늦다.
 
 ## 시험
 
@@ -68,7 +76,7 @@ python3 -m qsentry run -c configs/example_rtsp.yaml --duration 30
 QSENTRY_TEST_CPUS=0-7 tools/run_tests.sh      # 쓸 CPU 번호를 적는다
 ```
 
-표준 `unittest`만 쓴다. 8개 논리 CPU에서 12~15분쯤 걸린다. 시험 2,144개 가운데 64개는 이 저장소에 넣지 않은 합성 영상을 쓰므로 전부 또는 일부를 건너뛴다. 성능 시험 1개는 `QSENTRY_PERF_SMOKE=1`일 때만 돈다. 정해진 시간 안의 처리량이나 지연을 보는 시험은 컴퓨터가 아주 바쁘면 실패할 수 있다.
+표준 `unittest`만 쓴다. 8개 논리 CPU에서 15~20분쯤 걸린다. 시험 2,274개 가운데 64개는 이 저장소에 넣지 않은 합성 영상을 쓰므로 전부 또는 일부를 건너뛴다. 성능 시험 1개는 `QSENTRY_PERF_SMOKE=1`일 때만 돈다. 정해진 시간 안의 처리량이나 지연을 보는 시험은 컴퓨터가 아주 바쁘면 실패할 수 있다.
 
 ## 구성
 
@@ -77,7 +85,7 @@ QSENTRY_TEST_CPUS=0-7 tools/run_tests.sh      # 쓸 CPU 번호를 적는다
 | `src/qsentry/` | 제품 코드(`ingest` 수집, `infer` 추론, `track` 추적, `rules` 규칙, `events` 사건, `media` 스냅샷·클립, `transport` 프로세스 사이 전달, `eval` 평가) |
 | `configs/` | 설정 예시 |
 | `models/dfine-n-coco/` | 탐지기 모델과 그 라이선스 |
-| `tests/`, `tools/` | 시험과 시험용 도구(RTSP 모의 카메라 등) |
+| `tests/`, `tools/` | 시험과 시험용 도구(RTSP·HTTP 모의 카메라 등) |
 
 코드 주석에 나오는 `MUST-…`, `SHOULD-…`, `KPI-…`, `P2D-…`, `P2R-…`, `K01`, `R-S3` 같은 표시와 'analysis 6.1', 'design 9장' 같은 말은 이 저장소에 넣지 않은 명세서, 분석서, 설계 문서를 가리킨다. 'review', 'round', 'dev batch', 'lane', 'handoff', 'tester', 'builder'와 `P2`, `E1b`, `R1-2`, `S4` 같은 표시는 개발 중의 단계, 작업 묶음, 검토 항목을 가리킨다.
 

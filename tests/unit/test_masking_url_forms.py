@@ -145,10 +145,10 @@ def channel(url: str):
     return parse_config({"channels": [{"id": "c", "url": url}]}).channels[0]
 
 
-def command(*args: str) -> tuple[int, str]:
-    """The exit code of a command line and all that it prints."""
+def command(*args: str, typed: str = "") -> tuple[int, str]:
+    """The exit code of a command line and all that it prints. ``typed``: a line on its standard input."""
     out = io.StringIO()
-    with redirect_stdout(out), redirect_stderr(out):
+    with redirect_stdout(out), redirect_stderr(out), mock.patch("sys.stdin", io.StringIO(typed + "\n")):
         try:
             code = cli_main(list(args))
         except SystemExit as exc:  # a usage error
@@ -505,8 +505,9 @@ class OutputTests(Base):
         for url, shown in ((PATH_FORM.replace("192.0.2.10:554", "127.0.0.1:9"), "/user=admin_password=***"),
                            (f"rtsp://127.0.0.1:9/a?pw={PW}", "/a?pw=***"),
                            (f"rtsp://127.1:9/{PW}@cam1/s", "rtsp://***/s")):  # '127.1' reads as a name
+            self.forget()
             with self.subTest(url=url):
-                code, text = command("probe", url, "--timeout", "1")
+                code, text = command("probe", "-", "--timeout", "1", typed=url)
                 self.assertEqual(code, 1)
                 self.assertIn(shown, text)
                 self.assertNotIn(PW, text)
@@ -516,8 +517,9 @@ class OutputTests(Base):
         for url, reason in ((f"rtsp:/admin:{PW}@127.0.0.1:9/s", slashes), (f"rtsp:admin:{PW}@127.0.0.1:9/s", slashes),
                             (f"admin:{PW}@127.0.0.1:9/s", slashes),
                             (f"rtsp://admin:12/{PW}@127.0.0.1:9/s", "url: the user name or password holds a raw '/'")):
+            self.forget()
             with self.subTest(url=url):
-                code, text = command("probe", url, "--timeout", "1")
+                code, text = command("probe", "-", "--timeout", "1", typed=url)
                 self.assertEqual(code, 2)
                 self.assertTrue(text.startswith(reason), text)
                 self.assertNotIn(PW, text)
@@ -558,6 +560,8 @@ class OutputTests(Base):
     def test_error_texts_quote_the_url_as_repr_does(self):  # RED
         url = f"rtsp://admin:a'b\"{PW}@127.0.0.1:9/s"
         register_url_secrets(url)
+        self.addCleanup(av.logging.set_level, av.logging.get_level())
+        av.logging.set_level(None)  # else, after a command that sets it, the text holds FFmpeg's log line instead
         with self.assertRaises(av.error.FFmpegError) as ctx:
             av.open(url, options={"rtsp_transport": "tcp"}, timeout=2)
         self.assertIn(repr(url), str(ctx.exception))  # precondition: PyAV's text holds the URL in this form

@@ -1,14 +1,18 @@
 """Per-channel ingest thread: source -> packet ring -> decoder -> sampler -> resize -> transport.
 
-One thread per channel. PyAV releases the GIL while demuxing, decoding and scaling, so a
-worker process can run 8-16 channels as threads (analysis 6.2 언어, 프로세스 구조).
+One thread per channel, and one more that reads ahead for an HLS camera (``source.Segment``). PyAV
+releases the GIL while demuxing, decoding and scaling, so a worker process can run 8-16 channels as
+threads (analysis 6.2 언어, 프로세스 구조).
 
 Failure handling:
 
-* A live (RTSP) channel never ends by itself. An open failure, a read error, the end of the
-  stream and also an unexpected exception (counted in ``crashes``) lead to a reconnect with
-  backoff. Waits are measured start-to-start: an attempt starts at least the backoff delay and at
-  most ``backoff_max_s`` after the previous one started (MUST-01 AC2).
+* A camera channel (RTSP, and in live mode any other network address without ``loop``:
+  ``ChannelConfig.is_camera``) never ends by itself. An open failure, a read error, silence for
+  longer than ``rtsp.timeout_s``, no picture for twice as long whatever else comes, pictures that can no longer
+  be decoded for 30 s (or never could for 5 min), the end of the stream and also an unexpected exception
+  (counted in ``crashes``) lead to a reconnect with backoff. Waits are
+  measured start-to-start: an attempt starts at least the backoff delay and at most
+  ``backoff_max_s`` after the previous one started (MUST-01 AC2).
 * A file channel ends ``finished`` at the end of the file, or ``failed`` with a message when it
   cannot be opened, carries no timestamps, or (with ``loop``) yields no video packets.
 
@@ -38,7 +42,7 @@ latency.
 Media (MUST-06, ``qsentry.media``): with a media service, the runner publishes the stream parameters
 of every segment (``StreamParamsRegistry``; packets carry the version), hands every packet it pushes
 into the ring to ``media.tap`` (the same object, after the push, outside the ring lock) and calls
-``media.end_stream`` when its timeline ends (an RTSP segment ends, a file that does not loop ends;
+``media.end_stream`` when its timeline ends (a camera segment ends, a file that does not loop ends;
 never between the passes of a looping file). The ring then keeps at least ``media_ring_min_s`` (the
 clip pre-roll plus the request handling margin) plus the longest GOP measured so far (2 s until
 measured), so a clip can start at the keyframe at or before ``t - pre_s``; a smaller
@@ -50,7 +54,8 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
+from dataclasses import replace
 from typing import Callable
 
 import av
@@ -66,7 +71,7 @@ from .decoder import SoftwareDecoder
 from .packet_ring import PacketRing, RingPacket
 from .resize import Resizer
 from .sampler import AnalysisRateController, PtsGridSampler
-from .source import Backoff, GopMeter, SourceError, is_rtsp, iter_packets, open_segment, retry_wait
+from .source import Backoff, GopMeter, SourceError, iter_packets, open_segment, retry_wait
 
 log = logging.getLogger(__name__)
 
@@ -77,7 +82,12 @@ _NO_TIMESTAMP_PACKETS = 25  # a file whose first 25 video packets carry no pts/d
 _KEYFRAME_WAIT_PACKETS = 250  # feed the decoder anyway if no keyframe-flagged packet arrives in time
 _KEYFRAME_WAIT_NS = 10_000_000_000
 _ACQUIRE_WAIT_S = 0.1  # video-clock mode: wait for a slot in steps of this, checking for stop
+_UNDECODED_NS = 30_000_000_000  # a camera whose packets give no more pictures for so long, and
+_UNDECODED_PACKETS = 100  # so many of them, is connected again: its codec may have changed
+_NO_PICTURE_NS = 300_000_000_000  # the same for a connection that has given none yet: it may have to wait for a
+# keyframe, or for all of some 250 strips when the camera sends only a strip of one with every picture
 _GOP_GUESS_S = 2.0  # ring sizing for media until the GOP is measured (typical CCTV sub-stream GOP)
+_SEEN_KEYFRAMES = 1024  # of an HLS camera, remembered over connections: each starts three segments back
 
 
 class ChannelRunner(threading.Thread):
@@ -125,7 +135,9 @@ class ChannelRunner(threading.Thread):
         self.rate = AnalysisRateController(base_fps) if (clock.live and overload_step_down) else None
         self.finished = threading.Event()
         self._seq = int(seq_start)
-        self._live = is_rtsp(cfg.url)
+        self._live = cfg.is_camera(clock.live)
+        self._seen: deque = deque(maxlen=_SEEN_KEYFRAMES)
+        self._quiet = threading.Event()  # the camera sends few pictures (``open_segment``)
         self._age_limit_ns = int(frame_age_limit_ms * 1e6)
         self._decode_errors_prev = 0
         self._corrupt_frames_prev = 0
@@ -177,7 +189,8 @@ class ChannelRunner(threading.Thread):
             segment = None
             try:
                 try:
-                    segment = open_segment(self.cfg.url, segment_index, self.rtsp_cfg.timeout_s)
+                    segment = open_segment(self.cfg.url, segment_index, self.rtsp_cfg.timeout_s, camera=True,
+                                           quiet=self._quiet)
                 except SourceError as exc:
                     self.counters.connect_failures += 1
                     self.counters.last_error = str(exc)
@@ -238,18 +251,20 @@ class ChannelRunner(threading.Thread):
     def _on_connected(self, segment, segment_index: int) -> None:
         c = self.counters
         c.connects += 1
-        c.status = "streaming"
-        c.last_sample_ns = time.monotonic_ns()  # grace period for the first sample of a connection
         c.probe = {**segment.probe.as_dict(), **self.gop.as_dict()}
         if self.on_probe:
             self.on_probe(self.cfg.id, segment.probe)
+
+    def _on_streaming(self) -> None:
+        self.counters.status = "streaming"
+        self.counters.last_sample_ns = time.monotonic_ns()  # grace period for the first sample of a connection
 
     # ------------------------------------------------------------------ one segment
     def _run_segment(self, segment, pts_offset_s: float, backoff: Backoff) -> tuple[float, str | None]:
         """Read one segment to its end. Returns (media duration in seconds, fatal error or None)."""
         c = self.counters
         stream = segment.stream
-        tb = float(stream.time_base)
+        tb = float(segment.time_base)
         offset_ticks = int(round(pts_offset_s / tb)) if tb > 0 else 0
         try:
             decoder = SoftwareDecoder(stream, skip_nonref=self.cfg.skip_nonref)
@@ -258,11 +273,15 @@ class ChannelRunner(threading.Thread):
             raise
         if self.media is not None:
             try:  # the packets of this segment decode and remux with these parameters
-                self._params_version = self.stream_params.publish(StreamParams.from_stream(stream))
+                params = StreamParams.from_stream(stream)
+                if segment.untimed:  # packets with arrival times: neither the stream's unit nor its rate holds
+                    params = replace(params, time_base=segment.time_base, frame_rate=None)
+                self._params_version = self.stream_params.publish(params)
             except Exception as exc:
                 self._media_failed("stream parameters", exc)
         self._selftest_published = False
         self._segment_timed = False
+        self.sampler.arrival_times = segment.untimed
         self.gop.new_segment()
         # (receive time, ring generation) of each packet by its pts, for the frame decoded from it
         recv_by_pts: OrderedDict[int, tuple[int, int]] = OrderedDict()
@@ -277,8 +296,12 @@ class ChannelRunner(threading.Thread):
         timestamps_seen = False
         feeding = False  # the decoder is fed from the first keyframe of the segment on
         pre_key = 0
+        newest_pts: int | None = None  # of the decoded pictures of an untimed camera
+        undecoded = t_decoded = 0  # packets since the last picture, and when that was
+        decoded = False  # there was one
         try:
-            for item in iter_packets(segment, self.clock, self.stop_event, self.cfg.pacing, pts_offset_s):
+            for item in iter_packets(segment, self.clock, self.stop_event, self.cfg.pacing, pts_offset_s,
+                                     seen=self._seen):
                 pkt = item.packet
                 last_recv = item.t_recv_ns
                 n_packets += 1
@@ -337,7 +360,23 @@ class ChannelRunner(threading.Thread):
                         feeding = True
                         log.warning("channel %s: no keyframe-flagged packet in the first %d packets; "
                                     "decoding anyway", self.cfg.id, pre_key)
-                for frame in decoder.decode(pkt):
+                frames = decoder.decode(pkt)
+                decoded, undecoded = decoded or bool(frames), 0 if frames else undecoded + 1
+                if undecoded < 2:
+                    t_decoded = time.monotonic_ns()
+                elif self._live and undecoded > _UNDECODED_PACKETS and \
+                        time.monotonic_ns() - t_decoded > (_UNDECODED_NS if decoded else _NO_PICTURE_NS):
+                    raise SourceError(f"no picture in the last {undecoded} packets: the camera may have changed its codec")
+                for frame in frames:
+                    if segment.untimed and frame.pts is not None:
+                        if newest_pts is not None and frame.pts < newest_pts:
+                            raise SourceError("the pictures have no timestamps and are not sent in the order in which "
+                                              "they are shown (B-frames). Switch B-frames off or let the camera send "
+                                              "MPEG-TS")
+                        newest_pts = frame.pts
+                    if c.probe is not None and not segment.probe.width:  # joined long before this keyframe
+                        segment.update_probe()
+                        c.probe = {**segment.probe.as_dict(), **self.gop.as_dict()}
                     self._on_frame(frame, tb, pts_offset_s, offset_ticks, recv_by_pts, last_recv)
                 if self._live and (item.t_recv_ns - t_stream_start) > _BACKOFF_RESET_AFTER_S * 1e9:
                     backoff.reset()
@@ -351,11 +390,11 @@ class ChannelRunner(threading.Thread):
                     self._flush(decoder, tb, pts_offset_s, offset_ticks, recv_by_pts, last_recv)
             if fatal is None and not self._live and n_packets > 0 and not timestamps_seen:
                 fatal = "stream has no timestamps (raw elementary stream?)"
-        except (av.error.FFmpegError, OSError) as exc:
+        except (av.error.FFmpegError, OSError, SourceError) as exc:
             c.read_errors += 1
             c.last_error = mask_text(safe_exc(exc))
             log.warning("channel %s: read error: %s", self.cfg.id, c.last_error)
-            if not self.stop_event.is_set() and feeding:
+            if not self.stop_event.is_set() and feeding and not isinstance(exc, SourceError):
                 # Frames the decoder holds for reordering belong to packets already counted in E.
                 self._flush(decoder, tb, pts_offset_s, offset_ticks, recv_by_pts, last_recv)
         finally:
@@ -428,6 +467,8 @@ class ChannelRunner(threading.Thread):
                   recv_by_pts: OrderedDict, fallback_recv_ns: int) -> None:
         c = self.counters
         c.frames_decoded += 1
+        if c.status != "streaming":  # only now: a camera may connect, and even send, and show nothing
+            self._on_streaming()
         if frame.pts is None:
             # The first frame of an RTSP session has no timestamp (FFmpeg gives the first packet
             # none); before the grid is anchored that loses no sample.

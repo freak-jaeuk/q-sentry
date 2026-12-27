@@ -16,6 +16,11 @@ interval within 200 ± 40 ms on a regular source:
 
 The grid is re-anchored on a PTS discontinuity (backwards step, or a forward jump larger than
 ``max_gap_s``), which happens after a camera restart, a reconnect or a timestamp wrap.
+
+``arrival_times``: the times are those at which the pictures came, so they vary by some ms. Pictures
+about one ``period`` apart that lie half a period from the grid would then fall into the capture window
+of the grid point before or after at random, and up to a quarter of them would be lost. For such a slow
+source the grid follows the pictures: the next grid point is one ``period`` after the last sample.
 """
 
 from __future__ import annotations
@@ -45,6 +50,8 @@ class PtsGridSampler:
         self._origin: float | None = None
         self._k = 0
         self._last_pts: float | None = None
+        self.arrival_times = False
+        self._missed = 0.0  # part of a period without a picture that is not counted yet (arrival times)
         self.stats = SamplerStats()
 
     @property
@@ -90,13 +97,21 @@ class PtsGridSampler:
         if pts_s + 1e-9 < grid - half:
             return False
 
-        # Selected for grid point k. Advance k to the first grid point strictly later than this
-        # frame's capture window, counting grid points that the source left without a frame.
-        next_k = int(math.floor((pts_s + half - self._origin) / self.period)) + 1
-        if next_k <= self._k:
-            next_k = self._k + 1
-        self.stats.skipped_grid_points += max(0, next_k - self._k - 1)
-        self._k = next_k
+        if self.arrival_times and half >= 0.45 * self.period:
+            self._missed += (pts_s - self._origin) / self.period - self._k
+            skipped = max(0, int(self._missed))
+            self._missed = max(-1.0, self._missed - skipped)
+            self._anchor(pts_s)
+            self._k = 1
+        else:
+            # Selected for grid point k. Advance k to the first grid point strictly later than this
+            # frame's capture window, counting grid points that the source left without a frame.
+            next_k = int(math.floor((pts_s + half - self._origin) / self.period)) + 1
+            if next_k <= self._k:
+                next_k = self._k + 1
+            skipped = max(0, next_k - self._k - 1)
+            self._k = next_k
+        self.stats.skipped_grid_points += skipped
         self.stats.selected += 1
         return True
 

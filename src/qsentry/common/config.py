@@ -26,7 +26,7 @@ Example::
       enabled: true
       lost_buffer_s: 1.5
       dedup_iou: 0.9        # same-group duplicate boxes suppressed before the tracker (0 = off)
-    rtsp:
+    rtsp:                   # every camera, also one that is not RTSP (ChannelConfig.is_camera)
       timeout_s: 5
       backoff_initial_s: 1
       backoff_max_s: 30
@@ -35,7 +35,7 @@ Example::
     media: {}               # snapshots, clips, retention (qsentry.media.config)
     channels:
       - id: cam01
-        url: rtsp://user:pass@10.0.0.5/stream2
+        url: rtsp://user:pass@10.0.0.5/stream2   # or http://...: MJPEG, MPEG-TS, FLV, MP4, HLS, H.264, H.265
         zones: []           # rule zones, lines and rules of the channel (qsentry.rules.config)
         lines: []
         rules: []
@@ -126,6 +126,10 @@ log = logging.getLogger(__name__)
 # Whole-string patterns (fullmatch): '$' with match() would accept a trailing newline.
 _ID_RE = re.compile(r"[A-Za-z0-9_.\-]{1,64}")
 _INSTANCE_RE = re.compile(r"[A-Za-z0-9]{1,32}")  # shared-memory segment names (transport/shm.py)
+# The kinds of address this product reads. With one that FFmpeg does not know a channel would try to connect for ever.
+_SCHEMES = frozenset(("file", "rtsp", "rtsps", "http", "https", "rtmp", "rtmps", "rtmpt", "rtmpts", "udp", "udplite",
+                      "rtp", "tcp", "tls", "unix", "mmsh", "mmst", "ftp"))
+MAX_TIMEOUT_S = 2000.0  # FFmpeg takes at most 2,147 s for RTSP
 MAX_INGEST_WORKERS = 64
 MAX_SLOTS_PER_WORKER = 256  # transport.shm.MAX_SLOTS
 RUN_SOCKET_NAME = "infer.sock"  # the control socket in the run folder of the ingest workers
@@ -227,6 +231,13 @@ class ChannelConfig:
     @property
     def is_rtsp(self) -> bool:
         return self.url.lower().startswith(("rtsp://", "rtsps://"))
+
+    def is_camera(self, live: bool) -> bool:
+        """True for a source that has no end: it is connected again whenever it stops. In live mode
+        that is every network address without ``loop``; anything else is read like a file, to its end
+        (or again and again). RTSP is always a camera."""
+        network = "://" in self.url and not self.url.lower().startswith("file://")
+        return self.is_rtsp or (live and network and not self.loop)
 
     @property
     def safe_url(self) -> str:
@@ -494,6 +505,8 @@ def parse_config(raw: dict[str, Any], base_dir: Path | str = ".") -> AppConfig:
     _check_thresholds(model.thresholds)
     if rtsp.timeout_s <= 0 or rtsp.backoff_initial_s <= 0 or rtsp.backoff_max_s < rtsp.backoff_initial_s:
         raise ConfigError("rtsp timeouts/backoff must be positive and backoff_max_s >= backoff_initial_s")
+    if rtsp.timeout_s > MAX_TIMEOUT_S:
+        raise ConfigError(f"rtsp.timeout_s must be at most {MAX_TIMEOUT_S:.0f}")
     if not 0 <= rtsp.backoff_jitter < 1:
         raise ConfigError("rtsp.backoff_jitter must be within [0, 1)")
     if output.status_interval_s < 0:
@@ -577,7 +590,7 @@ def parse_config(raw: dict[str, Any], base_dir: Path | str = ".") -> AppConfig:
         if ch.is_rtsp and pipeline.mode == "video":
             raise ConfigError(f"channel {ch.id}: video-clock mode is for file input only")
         if ch.is_rtsp and ch.loop:
-            raise ConfigError(f"channel {ch.id}: loop applies to files only")
+            raise ConfigError(f"channel {ch.id}: loop does not apply to an rtsp:// address")
         if ch.pacing == "asap" and pipeline.mode != "video":
             raise ConfigError(f"channel {ch.id}: pacing 'asap' requires pipeline.mode 'video'")
         if ch.ring_seconds < 0:
@@ -602,7 +615,13 @@ def parse_config(raw: dict[str, Any], base_dir: Path | str = ".") -> AppConfig:
         if output.status_interval_s > 10:
             log.warning("output.status_interval_s=%s: faults reach status.json later than the 10 s of MUST-08 AC2",
                         output.status_interval_s)
-        if any(ch.is_rtsp for ch in channels) and rtsp.backoff_max_s + _SETUP_AND_FIRST_IDR_S > _RECOVERY_BOUND_S:
+        for ch in channels:
+            if ch.loop and "://" in ch.url:
+                log.warning("channel %s: loop is on, so this address is played like a file: without time limits, from "
+                            "its start again after a cut, and the channel ends when it cannot be opened again. Leave "
+                            "loop out for a camera", ch.id)
+        if (any(ch.is_camera(True) for ch in channels)
+                and rtsp.backoff_max_s + _SETUP_AND_FIRST_IDR_S > _RECOVERY_BOUND_S):
             log.warning("rtsp.backoff_max_s=%s: worst-case recovery after a long outage is about %.1f s, "
                         "above the 35 s of MUST-01 AC2", rtsp.backoff_max_s,
                         rtsp.backoff_max_s + _SETUP_AND_FIRST_IDR_S)
@@ -627,7 +646,11 @@ def check_url(url: str, where: str, base_dir: Path | str) -> None:
         if ((re.match(r"(?i)\s*(?:rtsp|http)s?\s*(?:[:;]|/[/:])", url) or re.search(r"(?:^/*|//)[^/]*:", login))
                 and not os.path.exists(os.path.join(base_dir, url))):
             raise ConfigError(f"{where}: a camera URL starts with rtsp://, rtsps:// or http://")
-        return
+        if "://" not in url:
+            return  # a file
+    if url.partition("://")[0].lower() not in _SCHEMES:
+        raise ConfigError(f"{where}: unknown kind of address before '://'. A camera URL starts with rtsp://, rtsps:// "
+                          f"or http://")
     cut, port_ok = cut_credential(url), True
     # urlsplit refuses a raw '[' in a password, FFmpeg opens such an http URL: http is checked only without a login
     has_login = re.match(r"[^/]*//[^/?#]*@", url)
@@ -875,6 +898,11 @@ def _parse_wall_ns(text: str, where: str = "video_start") -> int:
 
 def load_config(path: str | os.PathLike) -> AppConfig:
     p = Path(path)
-    with p.open("r", encoding="utf-8") as fh:
-        raw = yaml.safe_load(fh) or {}
+    try:
+        with p.open("r", encoding="utf-8") as fh:
+            raw = yaml.safe_load(fh) or {}
+    except OSError:
+        raise
+    except Exception as exc:  # also bytes that are no UTF-8, a date that does not exist, a wrong tag or too many levels
+        raise ConfigError(f"{p} is not a valid YAML text: {exc}") from None
     return parse_config(raw, base_dir=p.resolve().parent)

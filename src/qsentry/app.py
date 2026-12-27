@@ -557,7 +557,8 @@ class Pipeline:
     def wait(self, duration_s: float | None = None) -> None:
         """Block until every finite channel finished, the duration elapsed, or stop() was called."""
         deadline = None if duration_s is None else time.monotonic() + duration_s
-        all_finite = all(not (ch.is_rtsp or ch.loop) for ch in self.channels)
+        live = self.cfg.pipeline.mode == "live"
+        all_finite = all(not (ch.is_camera(live) or ch.loop) for ch in self.channels)
         while not self.stop_event.is_set():
             if all_finite:
                 if self.workers is not None:

@@ -1,21 +1,32 @@
-"""Stream sources: RTSP over TCP and files (live pacing or video-clock mode).
+"""Stream sources: cameras (RTSP over TCP, HTTP) and files (live pacing or video-clock mode).
 
 Each (re)connection or file pass is a *segment*: a freshly opened container whose packets are
 read in decode order. The channel runner creates a new decoder per segment, flushes it at the
 end of the segment, and resets or offsets timestamps between segments.
+
+The caller says whether an address is a camera (``ChannelConfig.is_camera``): opening and reading
+a camera have time limits, so a camera that is off or silent ends the segment and is connected
+again; a file has none.
 """
 
 from __future__ import annotations
 
 import logging
+import math
+import queue
 import random
+import re
 import threading
+import time
+import zlib
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from fractions import Fraction
-from typing import Iterator
+from typing import Callable, Iterator
+from urllib.parse import urljoin
 
 import av
+import av.container.core
 
 from ..common.clock import Clock, VideoClock
 from ..common.masking import mask_url
@@ -23,9 +34,70 @@ from ..common.types import ProbeInfo
 
 log = logging.getLogger(__name__)
 
+ARRIVAL_TIME_BASE = Fraction(1, 90_000)  # of the arrival times that packets without a timestamp get
+_NOTIMESTAMPS = 0x0080  # FFmpeg's AVFMT_NOTIMESTAMPS: the format carries no timestamps
+_ANALYSIS_S = 3.0  # FFmpeg may read so much of a camera's stream before it opens
+_GLANCE = {"analyzeduration": "1", "fpsprobesize": "2"}  # a few pictures, for a camera that is too slow for that
+_CATCH_UP = 1.25  # packets of a camera that wait together are handed on at this multiple of media time
+_AHEAD = 250  # packets of an HLS camera that are read ahead at most
+_CLOSE_S = 2.0  # to wait so long for the thread that reads them when the connection is closed
+_WAITED_NS = 2_000_000  # a packet that took this long to come: ingest had read all that the camera sent,
+_STARVED = 3  # unless its thread got no CPU or interpreter lock: it must also be so many times as long as the
+_READS = 50  # longest delay by ingest itself in so many reads
+_PIECE_NS = 15_000_000  # a packet that was waited for so long begins a piece
+_BACKLOG_NS = 15_000_000  # a shorter lag is no backlog: some reads take longer than others
+_CLOCK_STEP_NS = 5_000_000_000  # a longer step between two packets, or one back by more than
+_CLOCK_BACK_NS = 100_000_000  # this: the camera's clock was set
+_MINUTE_NS = 60_000_000_000
+_LATER_NS = 15_000_000_000  # a warning when the pictures of a whole minute come so much later than those of an
+_EARLIER_NS = 75_000_000_000  # earlier one, or so much earlier (a server may begin with a minute of older video);
+_DRIFT_SHARE = 0.001  # this share of the time since then does not count: clocks may differ by that much
+_WRAP = 1 << 33  # the timestamps of MPEG-TS begin again at 0 there, every 26.5 h
+_SKIP_NS = 30_000_000_000  # a new connection to an HLS camera skips what earlier ones read for at most this long
+_PLAYLIST_BYTES = 16_000_000  # an HLS playlist is shorter: this is a list of 2 s segments for a week
+
 
 class SourceError(RuntimeError):
     """Opening or reading a source failed. The message never contains credentials."""
+
+
+class _ReadLimit(threading.local):
+    """The clock that PyAV reads for its time limits, with an end for a read of this thread, and a memory.
+
+    PyAV starts its limit anew for every packet, also for one that it then drops without a word: a packet of
+    the sound, which nobody asked for, or of a stream that began after the open, as when another encoder goes on
+    behind the same address. The pictures may have stopped long ago, and the thread would never come back. So
+    once ``end`` is over, this clock runs ahead at each look, and PyAV's own limit ends the read.
+
+    PyAV looks at it when a read begins, and FFmpeg every time before it waits for data. So until the second look
+    nothing but this process took time.
+
+    In a thread with a ``stop`` this clock stands still, and a read may last for ever, until that is set.
+    """
+
+    stop: threading.Event | None = None
+    end = math.inf  # time.monotonic() at which the running read ends
+    over = False  # that time has come
+    looks = 0  # in the running read
+    second = 0.0  # when the second one was
+    _ahead = 0.0
+
+    def monotonic(self) -> float:
+        if self.stop is not None:
+            self._ahead += 1e9 * self.stop.is_set()
+            return self._ahead
+        now = time.monotonic()
+        self.looks += 1
+        if self.looks == 2:
+            self.second = now
+        if now > self.end:
+            self.over = True
+            self._ahead += 1e9  # s; more than any limit since the last look
+            now += self._ahead
+        return now
+
+
+_read_limit = av.container.core.time = _ReadLimit()  # PyAV (its version is pinned) calls time.monotonic() there
 
 
 class Backoff:
@@ -72,7 +144,7 @@ def _file_target(url: str) -> str:
 def probe_stream(container: av.container.InputContainer, stream: av.video.stream.VideoStream) -> ProbeInfo:
     cc = stream.codec_context
     rate = stream.average_rate or stream.guessed_rate or getattr(stream, "base_rate", None)
-    fps = float(rate) if rate else None
+    fps = float(rate) if rate and rate < 1000 else None  # opened without a picture: FFmpeg gives the unit of the times
     bit_rate = stream.bit_rate or container.bit_rate or None
     return ProbeInfo(
         codec=cc.name,
@@ -128,6 +200,83 @@ class LagEstimator:
         while mins[0][0] < horizon:
             mins.popleft()
         return d - mins[0][1]
+
+
+class PieceTiming:
+    """Lag and hand-over time of the packets of a camera that is not RTSP.
+
+    Unlike RTP packets, the pictures may come in pieces: a server that starts with the pictures since
+    the last keyframe, a relay that sends a full buffer at a time, an MP4 fragment or an HLS segment
+    every few seconds. The first picture of a piece is as old as the piece is long. A pause of the
+    network looks the same. Neither is a backlog of ingest: it had to wait for this packet, so it had
+    read all that had come before. (In a process whose threads fight for the interpreter lock a read may take
+    just as long although the packet is there; see ``_STARVED``.)
+
+    Lag: what ingest itself is behind. It comes from ``LagEstimator`` on a clock that stands still
+    while ingest waits for the camera, or holds a packet back. How old a picture was when it came is not
+    part of it.
+
+    Hand-over: what came together is handed on at ``_CATCH_UP`` times media time from the beginning of the
+    piece on, and at once when ingest is behind. A gap of up to 5 s (pictures that the camera left out, an HLS
+    segment that was lost) counts like the pictures that are missing. If it did not, the piece would be over
+    sooner, and the time to the next one might pass for a lost connection.
+
+    ``drift_ns`` is set once the pictures come much later (or, negative, earlier) than they once did, of
+    which the lag shows nothing: the network is too slow for them, or it is a recording, or their timestamps
+    are wrong. The least delay of each minute counts: that of the last picture of a piece.
+    """
+
+    def __init__(self, window_s: float = 30.0) -> None:
+        self._behind = LagEstimator(window_s)
+        self._last: int | None = None  # media time of the last packet
+        self._idle = 0  # how long ingest has waited for this camera or held its packets back
+        self._own: deque[int] = deque(maxlen=_READS)  # its own delays in the last reads
+
+    def on_packet(self, t_ask: int, t_wait: int, now: int, media: int) -> tuple[int, int]:
+        """(lag, time to hand it on) of a packet that ingest asked for at ``t_ask`` and got ``now``; only from
+        ``t_wait`` on it may have waited for the camera (all ns)."""
+        self._own.append(t_wait - t_ask)
+        wait = now - t_wait
+        if wait < max(_WAITED_NS, _STARVED * max(self._own)):
+            wait = 0
+        step = 0 if self._last is None else media - self._last
+        new = self._last is None or not -_CLOCK_BACK_NS <= step <= _CLOCK_STEP_NS  # the first packet, or another clock
+        if new:
+            step = 0
+            self._behind.reset()
+            self._out = now  # when the last packet was handed on
+            self._minute = now
+            self._low, self._high = math.inf, -math.inf  # least and largest of the least delays of the minutes so far
+            self._least = self._surely = math.inf  # that of the running one, and what it was at least
+            self.drift_ns = 0
+        if new or wait:
+            self._came = now  # what is read from here on came no earlier
+        if new or wait >= _PIECE_NS:
+            self._piece = now, media  # the packet that began it
+        self._last = media
+        self._idle += wait
+        lag = self._behind.update(now - self._idle, media)
+        due = now
+        if lag < _BACKLOG_NS:
+            t, m = self._piece
+            due = max(now, min(t + int((media - m) / _CATCH_UP), self._out + int(step / _CATCH_UP)))
+        self._idle += due - now
+        self._out = due
+        self._look_for_drift(now, media, lag)
+        return lag, due
+
+    def _look_for_drift(self, now: int, media: int, lag: int) -> None:
+        if now - self._minute >= _MINUTE_NS:
+            if self._low + _LATER_NS < self._surely < math.inf:
+                self.drift_ns = int(self._surely - self._low)
+            elif self._least < self._high - _EARLIER_NS:
+                self.drift_ns = int(self._least - self._high)
+            leeway = _DRIFT_SHARE * (now - self._minute)
+            self._low, self._high = min(self._low, self._least) + leeway, max(self._high, self._least) - leeway
+            self._minute, self._least, self._surely = now, math.inf, math.inf
+        self._least = min(self._least, now - media)
+        if lag < _BACKLOG_NS:  # (or else ingest itself may be why it is late)
+            self._surely = min(self._surely, self._came - media)
 
 
 class GopMeter:
@@ -189,42 +338,247 @@ class GopMeter:
 
 
 class Segment:
-    """One opened container. Iterate ``packets()`` to read video packets in decode order."""
+    """One opened container. Iterate ``packets()`` to read video packets in decode order.
 
-    def __init__(self, container, stream, probe: ProbeInfo, url: str, index: int) -> None:
+    ``untimed``: a camera format without timestamps (MJPEG over HTTP, a bare H.264 stream). FFmpeg
+    numbers such pictures as if they came at 25 fps, whatever the camera sends, or not at all;
+    ``packets()`` gives them their arrival time instead. ``time_base`` is the unit of the packets'
+    timestamps, the stream's own or ``ARRIVAL_TIME_BASE``.
+
+    ``limit_s``: the longest time without a picture, whatever else comes (``_ReadLimit``). ``t_wait``: since when
+    (``time.monotonic_ns``) the last packet may have been waited for; None if it was there already.
+
+    An HLS camera (``playlist``) is read ahead by a thread of its own, as players do. FFmpeg asks the server for a
+    segment when it has given the last one away, or at best when it begins to. The answer takes time; and a reader
+    that takes the pictures one by one, hardly faster than they were made (``PieceTiming``), would fall behind by
+    it with every segment, until some have left the playlist unread.
+    """
+
+    def __init__(self, container, stream, probe: ProbeInfo, url: str, index: int, camera: bool = False,
+                 limit_s: float = math.inf) -> None:
         self.container = container
         self.stream = stream
-        self.probe = probe
         self.rtsp = is_rtsp(url)  # not to be read from safe_url: a registered password may mask its scheme
+        self.camera = camera or self.rtsp
+        network = self.camera and not self.rtsp
+        self.playlist = network and container.format.name.startswith("hls")
+        self.untimed = network and bool(int(container.format.flags) & _NOTIMESTAMPS)
+        self._set_probe(probe)
+        self.time_base = ARRIVAL_TIME_BASE if self.untimed else stream.time_base
         self.safe_url = mask_url(url)
         self.index = index
+        self._limit_s = limit_s
+        self.t_wait: int | None = None
+        self._stop = threading.Event()
+        self._reader: threading.Thread | None = None
+
+    def _set_probe(self, probe: ProbeInfo) -> None:
+        self.probe = replace(probe, fps=None, time_base=ARRIVAL_TIME_BASE) if self.untimed else probe
+
+    def update_probe(self) -> None:
+        """Read the stream information again. A stream joined long before its next keyframe opens without
+        a picture size; the size is known once that keyframe has been decoded."""
+        self._set_probe(probe_stream(self.container, self.stream))
+
+    def _read(self) -> Iterator[av.Packet]:
+        packets, limit = (p for p in self.container.demux(self.stream) if p.size), _read_limit  # (PyAV's last is empty)
+        limit.over = False
+        while True:
+            limit.looks, limit.end = 0, 0.0 if limit.over else time.monotonic() + self._limit_s
+            try:
+                packet = next(packets, None)
+            except av.error.FFmpegError:  # (RTSP: 'Input/output error')
+                if not limit.over:
+                    raise
+                packet = None
+            finally:
+                limit.end = math.inf
+            if packet is None:
+                if limit.over:  # (FFmpeg may first hand out what it still held, and then wait again, fail or end the stream)
+                    raise TimeoutError(f"no picture for {self._limit_s:g} s")
+                return
+            self.t_wait = int(limit.second * 1e9) if limit.looks > 1 else None
+            yield packet
+
+    def _read_ahead(self) -> Iterator[av.Packet]:
+        packets: queue.Queue = queue.Queue(_AHEAD)
+        reader = threading.Thread(target=self._fill, args=(packets,), daemon=True,
+                                  name=f"{threading.current_thread().name}-ahead")
+        reader.start()  # (this may fail)
+        self._reader = reader
+        while True:
+            try:
+                item, self.t_wait = packets.get_nowait(), None
+            except queue.Empty:
+                self.t_wait = time.monotonic_ns()
+                try:
+                    item = packets.get(timeout=self._limit_s)
+                except queue.Empty:
+                    raise TimeoutError(f"no picture for {self._limit_s:g} s") from None
+            if item is None:
+                return
+            if isinstance(item, Exception):
+                raise item
+            yield item
+
+    def _fill(self, packets: queue.Queue) -> None:
+        """Run in the thread that reads ahead: the packets, and then None or what ended them."""
+        def put(item) -> None:
+            while not self._stop.is_set():
+                try:
+                    return packets.put(item, timeout=0.1)
+                except queue.Full:
+                    pass
+
+        _read_limit.stop, end = self._stop, None
+        try:
+            for packet in self.container.demux(self.stream):
+                if packet.size:
+                    put(packet)
+        except Exception as exc:
+            end = exc
+        put(end)
+        if self._stop.is_set():
+            self._close()
+
+    def packets(self, now_ns: Callable[[], int] = time.monotonic_ns) -> Iterator[av.Packet]:
+        """The video packets; an untimed camera's with their arrival time as pts and dts."""
+        if not self.untimed:
+            yield from self._read_ahead() if self.playlist else self._read()
+            return
+        first_ns, ticks = None, -1
+        for packet in self._read():
+            now = now_ns()
+            first_ns = now if first_ns is None else first_ns
+            ticks = max(ticks + 1, int((now - first_ns) * ARRIVAL_TIME_BASE.denominator // 1_000_000_000))
+            packet.time_base = ARRIVAL_TIME_BASE
+            packet.pts = packet.dts = ticks
+            packet.duration = 0
+            yield packet
 
     def close(self) -> None:
+        self._stop.set()
+        if self._reader is not None:
+            self._reader.join(_CLOSE_S)
+            if self._reader.is_alive():  # nothing ends FFmpeg's wait for a name server; the thread closes it then
+                return
+        self._close()
+
+    def _close(self) -> None:
         try:
             self.container.close()
         except Exception:  # pragma: no cover - closing a broken container
             pass
 
 
-def open_segment(url: str, index: int, rtsp_timeout_s: float = 5.0) -> Segment:
-    """Open ``url`` and select its first video stream. Raises SourceError with a masked message."""
+def _playlist_ended(address: str, limits: dict) -> bool:
+    """True when the HLS playlist at ``address`` is closed: a recording, or a camera that has stopped."""
+    text, deadline = "", time.monotonic() + limits["timeout"][0]
+    try:
+        for _ in range(2):  # a master playlist names the one to look at
+            if not address.startswith(("http://", "https://")):
+                return False  # a server must not choose a file of this computer
+            data = bytearray()
+            with av.open(address, format="data", **limits) as container:
+                for packet in container.demux():
+                    data += bytes(packet) if packet.size else b""
+                    if len(data) > _PLAYLIST_BYTES or time.monotonic() > deadline:
+                        return False  # it never ends
+            text = data.decode("utf-8", "replace")
+            variant = re.search(r"#EXT-X-STREAM-INF[^\n]*\n(?:#[^\n]*\n|\s)*([^#\s]\S*)", text)
+            if variant is None:
+                break
+            address = urljoin(address, variant[1])
+    except Exception:  # unknown: read it; an error of the camera shows there too
+        return False
+    return "#EXT-X-ENDLIST" in text
+
+
+def open_segment(url: str, index: int, timeout_s: float = 5.0, camera: bool = False, ended_ok: bool = False,
+                 quiet: threading.Event | None = None) -> Segment:
+    """Open ``url`` and select its first video stream. Raises SourceError with a masked message.
+
+    ``camera`` (always so for RTSP): the source is live, and ``timeout_s`` limits every wait for it. An
+    HLS playlist that has ended is no live source: FFmpeg would start at its beginning, and pictures
+    of long ago would pass for those of now. ``ended_ok`` opens it all the same.
+
+    ``quiet``: set here once the camera has sent too few pictures for a look at its stream. With the same event
+    its next connections begin without one.
+    """
+    quiet = threading.Event() if quiet is None else quiet
+    segment, address, limits = _open(url, index, timeout_s, camera, quiet)
+    # A playlist of the last few segments has no length; one of all segments has, also when it still grows: its text
+    # says whether it has ended. A camera may come back after FFmpeg has read its old list and before we read the new
+    # one. So a list that has not ended is opened again: this time between two such looks.
+    looked = False
+    while segment.playlist and not ended_ok and segment.container.duration is not None:
+        if _playlist_ended(address, limits):
+            segment.close()
+            raise SourceError(f"open failed for {mask_url(url)}: the HLS playlist has ended (a recording, or a camera "
+                              f"that has stopped)")
+        if looked:
+            break
+        segment.close()
+        segment, looked = _open(url, index, timeout_s, camera, quiet)[0], True
+    return segment
+
+
+def _is_mjpeg(container: av.container.InputContainer) -> bool:
+    """MJPEG is not opened a second time. A multipart one opens with its first picture, and would wait for more of
+    them with hardly any look; in its other forms the connection goes on after a look that was cut off."""
+    return any(s.codec_context.name == "mjpeg" for s in container.streams.video[:1])
+
+
+def _open(url: str, index: int, timeout_s: float, camera: bool, quiet: threading.Event) -> tuple[Segment, str, dict]:
+    """``open_segment`` without the look at an HLS playlist; also the address and the limits given to FFmpeg."""
+    timeout_us = str(int(timeout_s * 1_000_000))
+    scheme, sep, rest = url.partition("://")
+    address = scheme.lower() + sep + rest  # FFmpeg knows no 'RTSP://' or 'HTTP://'
+    # FFmpeg's rw_timeout ends one wait for data. PyAV's limits end each of the two steps of an open and each
+    # read, also one that gets a few bytes now and then or polls an HLS playlist that no longer grows: twice as
+    # long, because that playlist may rightly stay as it is for some seconds. FFmpeg's look at the stream should
+    # end before that limit: cut off by it, the connection counts as open but breaks soon after. But the look wants
+    # 20 pictures to see how many come in a second, and counts analyzeduration at the rate that the camera states.
+    # Many cameras send fewer pictures while nothing moves. Such a camera is opened again, with hardly any look. It
+    # may refuse that for a while, until it has noticed that the first connection is gone.
+    # max_ts_probe: raw H.264 has no timestamps, and FFmpeg would wait for the first one for 50 pictures.
+    # merge_pmt_versions: an MPEG-TS whose encoder starts again may go on with other stream numbers. HLS hands
+    # the options of seg_format_options on to its segments.
+    analysis_us = str(int(min(_ANALYSIS_S, timeout_s) * 1_000_000))
+    limits = {"options": {"rw_timeout": timeout_us, "analyzeduration": analysis_us, "max_ts_probe": "3",
+                          "merge_pmt_versions": "1", "seg_format_options": "merge_pmt_versions=1"},
+              "timeout": (2 * timeout_s, 2 * timeout_s)}
     try:
         if is_rtsp(url):
-            timeout_us = str(int(rtsp_timeout_s * 1_000_000))
             container = av.open(
-                url,
+                address,
                 options={"rtsp_transport": "tcp", "timeout": timeout_us},
-                timeout=(rtsp_timeout_s, rtsp_timeout_s),
+                timeout=(timeout_s, timeout_s),
             )
+        elif camera:
+            if not quiet.is_set():
+                began = time.monotonic()
+                container = av.open(address, **limits)
+                if time.monotonic() - began > 2 * timeout_s and not _is_mjpeg(container):
+                    quiet.set()
+                    container.close()
+            if quiet.is_set():
+                limits["options"].update(_GLANCE)
+                container = av.open(address, **limits)
+                if _is_mjpeg(container):  # the camera was set to MJPEG since
+                    quiet.clear()
         else:
-            container = av.open(_file_target(url))
+            container = av.open(_file_target(address if sep else url))
     except Exception as exc:  # av.error.* or OSError; the text may contain the URL with password
         raise SourceError(f"open failed for {mask_url(url)}: {type(exc).__name__}") from None
     if not container.streams.video:
         container.close()
+        quiet.clear()
         raise SourceError(f"no video stream in {mask_url(url)}")
     stream = container.streams.video[0]
-    return Segment(container, stream, probe_stream(container, stream), url, index)
+    segment = Segment(container, stream, probe_stream(container, stream), url, index, camera,
+                      2 * timeout_s if camera or is_rtsp(url) else math.inf)
+    return segment, address, limits
 
 
 class PacketPacer:
@@ -257,29 +611,80 @@ class PacketPacer:
         return None if self._stop.is_set() else due
 
 
+def _iter_camera(segment: Segment, clock: Clock, stop: threading.Event, lag_window_s: float,
+                 seen: deque) -> Iterator[PacketItem]:
+    """``iter_packets`` for a camera that is not RTSP (``PieceTiming``)."""
+    tb = float(segment.time_base)
+    timing = None if segment.untimed else PieceTiming(lag_window_s)
+    pts_ok = not segment.probe.has_b_frames
+    # A new connection to an HLS camera starts a few segments back: what earlier ones have read is skipped, up
+    # to the last keyframe that they read. A server that plays a recording again and again sends all of them
+    # again after it, and one that was started again sends all of them now: it is not waited for.
+    before, last = frozenset(seen), seen[-1] if seen else None
+    old, passed = segment.playlist and bool(before), False
+    told, t_ask = False, clock.now_ns()
+    t_skip = t_ask + _SKIP_NS
+    for packet in segment.packets(clock.now_ns):
+        now = clock.now_ns()
+        if stop.is_set():
+            return
+        if segment.playlist and packet.is_keyframe:
+            # The longer a connection lasts, the more often its MPEG-TS clock began again: FFmpeg counts on
+            key = (None if packet.dts is None else packet.dts % _WRAP, zlib.crc32(packet))
+            old = old and key in before and not passed and now < t_skip
+            passed = key == last
+            if not old:
+                seen.append(key)
+        if old:
+            t_ask = clock.now_ns()
+            continue
+        ts = packet.dts if packet.dts is not None else (packet.pts if pts_ok else None)
+        lag_ns = 0
+        if timing is not None and ts is not None:
+            t_wait = now if segment.t_wait is None else segment.t_wait
+            lag_ns, due = timing.on_packet(t_ask, t_wait, now, int(ts * tb * 1e9))
+            if timing.drift_ns and not told:
+                told = True
+                late = timing.drift_ns > 0
+                log.warning("%s: by now its pictures come %d s %s than their timestamps say: %s, or the timestamps are "
+                            "wrong", segment.safe_url, abs(timing.drift_ns) // 1_000_000_000,
+                            "later" if late else "earlier",
+                            "the network is too slow for them" if late else "it is a recording")
+            if due > now:
+                if stop.wait((due - now) / 1e9):
+                    return
+                now = clock.now_ns()
+        yield PacketItem(packet=packet, t_recv_ns=now - lag_ns, lag_ns=lag_ns)
+        t_ask = clock.now_ns()
+
+
 def iter_packets(segment: Segment, clock: Clock, stop: threading.Event, pacing: str, pts_offset_s: float = 0.0,
-                 lag_window_s: float = 30.0) -> Iterator[PacketItem]:
+                 lag_window_s: float = 30.0, seen: deque | None = None) -> Iterator[PacketItem]:
     """Yield the segment's video packets in decode order with their receive time.
 
     * RTSP: ``t_recv`` = read time minus the ingest lag (``LagEstimator`` on the DTS, or on the
       PTS for streams without B-frames), so a backlog in the socket buffer ages the frames
       instead of hiding behind a late read.
+    * Any other camera: the time it is handed on minus the time by which ingest itself is behind
+      (``PieceTiming``), and just the former for pictures without timestamps (``Segment.untimed``). How
+      old a picture was when it came is unknown. ``seen`` holds the keyframes that earlier connections
+      to an HLS camera read, so that a new one does not repeat them.
     * File, ``realtime``: packets are paced to media time; ``t_recv`` = min(read time, due time),
       so a packet released late because ingest fell behind keeps the time the camera would have
       delivered it.
     * File, ``asap`` (video-clock mode): no waiting; ``t_recv`` = media time on the channel's
       VideoClock (PTS-derived, reproducible).
     """
-    stream = segment.stream
-    tb = float(stream.time_base)
+    if segment.camera and not segment.rtsp:
+        yield from _iter_camera(segment, clock, stop, lag_window_s, deque() if seen is None else seen)
+        return
+    tb = float(segment.stream.time_base)
     pacer = PacketPacer(clock, stop) if pacing == "realtime" and not segment.rtsp else None
     lag = LagEstimator(lag_window_s) if segment.rtsp and clock.live else None
     pts_ok_for_lag = not segment.probe.has_b_frames
-    for packet in segment.container.demux(stream):
+    for packet in segment.packets():
         if stop.is_set():
             return
-        if packet.size == 0:
-            continue
         ts = packet.dts if packet.dts is not None else packet.pts
         media_s = (ts * tb + pts_offset_s) if ts is not None else None
         due = None

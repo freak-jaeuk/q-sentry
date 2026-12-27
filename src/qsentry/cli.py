@@ -6,6 +6,10 @@ Importing this module loads no third-party package (only the standard library an
 ``python -m qsentry.eval`` (17장). The product's dependencies (PyYAML, numpy, PyAV, OpenVINO) are
 imported by the other commands, inside them.
 
+Passwords: every user of a computer can read the command line of a running program. So ``run`` reads
+the camera addresses from its config, and ``probe`` from a config or from standard input: it refuses an
+address with a password as an argument, and so does ``selftest``.
+
 Exit codes: 0 done, 1 an unexpected error, 2 a bad argument or config (also an unknown
 ``--log-level``, an output, status or run folder refused at start, and for ``bench`` a
 ``--json-out`` file it may not write), 130 Ctrl-C before the pipeline has started (``run`` and
@@ -28,12 +32,13 @@ import logging
 import os
 import signal
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from .common.logging_setup import LOG_LEVELS, setup_logging
-from .common.masking import mask_text, register_url_secrets, safe_exc
+from .common.masking import mask_text, mask_url, register_url_secrets, safe_exc
 
 if TYPE_CHECKING:  # pragma: no cover
     from .common.config import AppConfig
@@ -51,6 +56,9 @@ EXIT_INCOMPLETE = 4
 _INCOMPLETE_COUNTERS = (("results_lines_lost", "results lines lost"), ("results_write_errors", "results write errors"),
                         ("events_lines_lost", "events lines lost"), ("events_write_errors", "events write errors"),
                         ("results_unemitted", "results unemitted"))
+# Why 'probe' and 'selftest' do not open an address that is given as an argument
+_SECRET_ARGUMENT = ("not opened: this address holds, or looks as if it holds, a user name, a password or a key, and every "
+                    "user of this computer can read the command line of a running program. ")
 
 
 def __getattr__(name: str):
@@ -205,34 +213,115 @@ def cmd_run(args) -> int:
     return code
 
 
+def _read_address() -> str:
+    """The address for ``probe -``: a line of standard input. What is typed on a terminal is not shown."""
+    text = ""
+    if sys.stdin is not None and sys.stdin.isatty():
+        from getpass import getpass
+
+        try:
+            text = getpass("camera address (not shown): ")
+        except EOFError:
+            pass
+    elif sys.stdin is not None:  # None: started with a closed standard input
+        text = sys.stdin.readline()
+    return text.lstrip("\ufeff").strip()  # (Windows editors may begin a file with that mark)
+
+
+def _probe_source(args) -> tuple[str, float, bool]:
+    """(address, seconds to wait, whether the config plays it like a file) of ``probe``. ConfigError for a
+    wrong or refused address."""
+    from .common.config import MAX_TIMEOUT_S, ConfigError, RtspConfig, check_url, load_config
+
+    if args.timeout is not None and not 0 < args.timeout <= MAX_TIMEOUT_S:  # also nan
+        raise ConfigError(f"--timeout: seconds above 0, at most {MAX_TIMEOUT_S:.0f}")
+    if (args.url is None) == (args.config is None) or (args.channel is not None and args.config is None):
+        raise ConfigError("give either an address ('-': read it from standard input) or --config, "
+                          "with --channel if it has more than one")
+    if args.config is not None:
+        cfg = load_config(args.config)
+        found = [ch for ch in cfg.channels if (ch.enabled if args.channel is None else ch.id == args.channel)]
+        if len(found) != 1:
+            raise ConfigError(f"--channel: choose one of {', '.join(ch.id for ch in cfg.channels)}")
+        return (found[0].url, cfg.rtsp.timeout_s if args.timeout is None else args.timeout,
+                not found[0].is_camera(cfg.pipeline.mode == "live"))
+    url = args.url
+    if url == "-":
+        try:
+            url = _read_address()
+        except UnicodeDecodeError:
+            raise ConfigError("the address on standard input is not valid text in this terminal's encoding") from None
+        if not url:
+            raise ConfigError("no address on standard input")
+        register_url_secrets(url)  # before any text about it
+    elif mask_url(url) != url:
+        raise ConfigError(_SECRET_ARGUMENT + "Give it in one of these ways:\n"
+                          "  python3 -m qsentry probe -                        then type or paste it (it is not shown)\n"
+                          "  python3 -m qsentry probe -c CONFIG --channel ID   the address in a config file\n"
+                          "Your shell may have kept this command in its history")
+    check_url(url, "url", ".")
+    return url, RtspConfig().timeout_s if args.timeout is None else args.timeout, False
+
+
 def cmd_probe(args) -> int:
     """Open a stream, print what was found, and measure the GOP (MUST-01 AC5)."""
+    from .common.config import ConfigError
+
+    try:
+        source = _probe_source(args)
+    except (ConfigError, OSError) as exc:
+        print(mask_text(str(exc)), file=sys.stderr)
+        return 2
+    # While FFmpeg waits for a camera it asks the clock in ingest.source, and PyAV drops what a signal handler
+    # raises there: Ctrl-C would do nothing. (Not while the address is typed: getpass must show the typing again.)
+    ctrl_c = (threading.current_thread() is threading.main_thread()
+              and signal.getsignal(signal.SIGINT) is signal.default_int_handler)
+    if ctrl_c:
+        signal.signal(signal.SIGINT, lambda *_: os._exit(130))
+    try:
+        return _probe(*source, args.gop_seconds)
+    finally:
+        if ctrl_c:
+            signal.signal(signal.SIGINT, signal.default_int_handler)
+
+
+def _probe(url: str, timeout_s: float, ended_ok: bool, gop_seconds: float) -> int:
     import av
 
-    from .common.config import ConfigError, check_url
+    from .common.config import ChannelConfig
+    from .ingest.decoder import SoftwareDecoder
     from .ingest.source import GopMeter, SourceError, open_segment
 
-    try:
-        check_url(args.url, "url", ".")
-    except ConfigError as exc:
-        print(str(exc), file=sys.stderr)
-        return 2
-    try:
-        seg = open_segment(args.url, 0, args.timeout)
-    except SourceError as exc:
-        print(str(exc), file=sys.stderr)
-        return 1
+    camera, quiet = ChannelConfig("probe", url).is_camera(live=True), threading.Event()
+    for last in (False, True):
+        try:
+            seg = open_segment(url, 0, timeout_s, camera=camera, ended_ok=ended_ok, quiet=quiet)
+            break
+        except SourceError as exc:
+            if last or not quiet.is_set():
+                print(str(exc), file=sys.stderr)
+                return 1
+        # It sends few pictures, so it was opened twice, and refused the second time: it may serve one client only and
+        # not have noticed yet that the first connection is gone
+        time.sleep(timeout_s)
     gop = GopMeter()
     try:
-        tb = float(seg.stream.time_base)
-        deadline = time.monotonic() + args.gop_seconds
+        tb = float(seg.time_base)
+        decoder = SoftwareDecoder(seg.stream)
+        deadline = time.monotonic() + gop_seconds
+        # Pictures without timestamps that FFmpeg had read while opening come at once: when they arrived is not
+        # known, so they count for the frames of a GOP, but not for its time. A computer that is busy can hold
+        # one up as if it had been waited for: the interval after it is too short, but not the next one
+        keys, enough = 0, 3 if seg.untimed else 2
         try:
-            for pkt in seg.container.demux(seg.stream):
-                if pkt.size == 0:
-                    continue
+            for pkt in seg.packets():
+                timed = not seg.untimed or (seg.t_wait is not None and time.monotonic_ns() - seg.t_wait > 5_000_000)
                 ts = pkt.pts if pkt.pts is not None else pkt.dts
-                gop.on_packet(bool(pkt.is_keyframe), ts * tb if ts is not None else None)
-                if (gop.keyframes >= 2 and gop.gop_s is not None) or time.monotonic() >= deadline:
+                gop.on_packet(bool(pkt.is_keyframe), ts * tb if timed and ts is not None else None)
+                keys += timed and bool(pkt.is_keyframe)
+                if gop.keyframes and not seg.probe.width and decoder.decode(pkt):
+                    seg.update_probe()
+                if (keys >= enough and gop.gop_s is not None) or time.monotonic() >= deadline:
                     break
         except (av.error.FFmpegError, OSError) as exc:
             print(f"reading for the GOP failed: {safe_exc(exc)}", file=sys.stderr)
@@ -244,6 +333,17 @@ def cmd_probe(args) -> int:
 
 def cmd_selftest(args) -> int:
     """ISA and precision, manifest integrity, model compile + one inference, decoder self-test."""
+    from .common.config import ConfigError, check_url
+
+    try:
+        for option, given in (("--clip", args.clip or ""), ("--image", args.image or "")):
+            # (FFmpeg opens 'rtsp:/user:password@...' and 'cache:http:/...?password=...' too)
+            if mask_url(given) != given and not os.path.exists(given):
+                raise ConfigError(_SECRET_ARGUMENT + "Give a file that exists")
+            check_url(given, option, ".")
+    except ConfigError as exc:
+        print(mask_text(str(exc)), file=sys.stderr)
+        return 2
     import numpy as np
 
     from .common.clock import LiveClock
@@ -417,8 +517,13 @@ def build_parser() -> argparse.ArgumentParser:
     r.set_defaults(func=cmd_run)
 
     pr = sub.add_parser("probe", help="open a stream or file and print what was found")
-    pr.add_argument("url")
-    pr.add_argument("--timeout", type=float, default=5.0)
+    pr.add_argument("url", nargs="?", metavar="address",
+                    help="address or file; '-' reads the address from standard input and does not show it. An address "
+                         "with a password is refused here, because every user can read a command line")
+    pr.add_argument("-c", "--config", help="probe a channel of this config")
+    pr.add_argument("--channel", metavar="ID", help="which channel of the config (not needed if only one is enabled)")
+    pr.add_argument("--timeout", type=float, default=None,
+                    help="seconds to wait for the camera (default 5, or rtsp.timeout_s of the config)")
     pr.add_argument("--gop-seconds", type=float, default=10.0, help="read at most this long to measure the GOP")
     pr.set_defaults(func=cmd_probe)
 
