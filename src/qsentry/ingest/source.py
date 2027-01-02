@@ -38,13 +38,27 @@ ARRIVAL_TIME_BASE = Fraction(1, 90_000)  # of the arrival times that packets wit
 _NOTIMESTAMPS = 0x0080  # FFmpeg's AVFMT_NOTIMESTAMPS: the format carries no timestamps
 _ANALYSIS_S = 3.0  # FFmpeg may read so much of a camera's stream before it opens
 _GLANCE = {"analyzeduration": "1", "fpsprobesize": "2"}  # a few pictures, for a camera that is too slow for that
-_CATCH_UP = 1.25  # packets of a camera that wait together are handed on at this multiple of media time
+_CATCH_UP = 1.25  # packets of a camera that wait together are handed on at this multiple of media time. The
+_RATE_NS = 10_000_000_000  # timestamps of some cameras run faster than the time does: how fast is measured over so
+_LONG_NS = 150_000_000_000  # long or more, as soon as nothing waits any more. After so long with something waiting,
+_HURRY = (_LONG_NS, 1.6), (240_000_000_000, 2), (300_000_000_000, 4)  # the rest is handed on at the first multiple,
+# after the longer times at the next ones, and nothing ever at a larger one. (Not sooner, and not as fast at once: a
+# relay may begin with two minutes of older video and then send 10 s at a time. At 4 times nothing would be left of
+# these after 2.5 s, and the silence until the next ones come would pass for a lost connection, after which all of this
+# would begin anew)
+_FAST = 1.2  # so many times too fast at most, and _CATCH_UP will do: pieces of uneven length look like that, too
+_OLDER = 1.5  # a server that began with 150 s of older video seems to be up to so many times too fast until that is
+_AGAIN_NS = 20_000_000_000  # caught up with. So this is measured once more before it counts, and soon: what waits for so
+# long after that is handed on as if it was true, and after twice as long at twice media time
 _AHEAD = 250  # packets of an HLS camera that are read ahead at most
 _CLOSE_S = 2.0  # to wait so long for the thread that reads them when the connection is closed
 _WAITED_NS = 2_000_000  # a packet that took this long to come: ingest had read all that the camera sent,
 _STARVED = 3  # unless its thread got no CPU or interpreter lock: it must also be so many times as long as the
 _READS = 50  # longest delay by ingest itself in so many reads
 _PIECE_NS = 15_000_000  # a packet that was waited for so long begins a piece
+_EMPTY_NS = 250_000_000  # and when one took longer than this, most likely nothing had waited. Surely not when what
+_SPAN_NS = 5_000_000_000  # came in the last 5 to 10 s took
+_SLOWER = 1.1  # so many times as long as it takes to hand it on
 _BACKLOG_NS = 15_000_000  # a shorter lag is no backlog: some reads take longer than others
 _CLOCK_STEP_NS = 5_000_000_000  # a longer step between two packets, or one back by more than
 _CLOCK_BACK_NS = 100_000_000  # this: the camera's clock was set
@@ -165,6 +179,8 @@ class PacketItem:
     packet: av.Packet
     t_recv_ns: int  # receive time used for frame age and deadline (see iter_packets)
     lag_ns: int = 0  # how late ingest read the packet compared with its schedule (0 if unknown)
+    early_ns: int = 0  # ingest could not read it before t_recv_ns + early_ns (B-frames, see BFrameLag)
+    hurried: bool = False  # handed on faster than usual (see PieceTiming)
 
 
 class LagEstimator:
@@ -173,8 +189,9 @@ class LagEstimator:
     ``d = read time - media time`` is constant while ingest keeps up (network delay plus the camera
     clock offset). When the ingest thread falls behind, packets wait in the socket buffer and ``d``
     grows. The lag of a packet is ``d`` minus the minimum of ``d`` over the last ``window_s``. A
-    backlog that stays constant longer than the window becomes invisible; one that keeps growing
-    stays visible. A media-time jump (backwards more than 1 s, forwards more than 5 s) restarts it.
+    backlog that stays constant longer than the window becomes invisible; of one that keeps growing
+    it shows what the last window added (below 1 % of overload never the 300 ms of the age limit). A
+    media-time jump (backwards more than 1 s, forwards more than 5 s) restarts it.
     """
 
     def __init__(self, window_s: float = 30.0) -> None:
@@ -202,6 +219,31 @@ class LagEstimator:
         return d - mins[0][1]
 
 
+class BFrameLag:
+    """By how much ingest itself is behind with an RTSP stream that has B-frames.
+
+    A picture is sent before the B-pictures that are shown before it, and it cannot be sent before it was taken.
+    Cameras then send all of them at once, or one by one until the next such picture is there. By the DTS
+    (``LagEstimator``), which are evenly spaced, all of the former but the last seem to be late; by the newest
+    PTS so far, all of the latter but the first. What both say counts, less the time for which ingest waited for
+    the packet: FFmpeg gives a picture out only when the next one begins to come, and so the last one of
+    those that were sent at once with the next ones.
+    """
+
+    def __init__(self, window_s: float = 30.0) -> None:
+        self._by_pts = LagEstimator(window_s)
+        self._dts: int | None = None
+        self._newest = 0
+
+    def update(self, t_read_ns: int, dts_ns: int, pts_ns: int, by_dts_ns: int, waited_ns: int) -> int:
+        last, self._dts = self._dts, dts_ns
+        if last is None or dts_ns < last - 1_000_000_000 or dts_ns > last + 5_000_000_000:  # as in LagEstimator
+            self._by_pts.reset()
+            self._newest = pts_ns
+        self._newest = max(self._newest, pts_ns)
+        return max(0, min(by_dts_ns, self._by_pts.update(t_read_ns, self._newest)) - waited_ns)
+
+
 class PieceTiming:
     """Lag and hand-over time of the packets of a camera that is not RTSP.
 
@@ -217,20 +259,30 @@ class PieceTiming:
     part of it.
 
     Hand-over: what came together is handed on at ``_CATCH_UP`` times media time from the beginning of the
-    piece on, and at once when ingest is behind. A gap of up to 5 s (pictures that the camera left out, an HLS
-    segment that was lost) counts like the pictures that are missing. If it did not, the piece would be over
-    sooner, and the time to the next one might pass for a lost connection.
+    piece on, and at once when ingest is behind. The multiple is larger when the camera's timestamps run too
+    fast (the pictures would come later and later), and when something has waited for a long time (``_HURRY``).
+    A gap of up to 5 s (pictures that the camera left out, an HLS segment that was lost) counts like the
+    pictures that are missing. If it did not, the piece would be over sooner, and the time to the next one might
+    pass for a lost connection. ``hurried`` is True while the multiple is larger than ``_CATCH_UP``: not every
+    sample is analysed then (``AnalysisRateController``).
 
     ``drift_ns`` is set once the pictures come much later (or, negative, earlier) than they once did, of
     which the lag shows nothing: the network is too slow for them, or it is a recording, or their timestamps
     are wrong. The least delay of each minute counts: that of the last picture of a piece.
     """
 
-    def __init__(self, window_s: float = 30.0) -> None:
+    def __init__(self, window_s: float = 30.0, end_ns: float = -math.inf) -> None:
         self._behind = LagEstimator(window_s)
+        self._end = end_ns  # media time at which a recording ends: all of it waits, and how fast it came says nothing
         self._last: int | None = None  # media time of the last packet
+        self._run = 0  # the same without the jumps of the camera's clock, from 0 on
         self._idle = 0  # how long ingest has waited for this camera or held its packets back
         self._own: deque[int] = deque(maxlen=_READS)  # its own delays in the last reads
+        self._rates = 1.0, 1.0, 1.0, 1.0  # how fast the camera's timestamps ran the last four times
+        self._speed = _CATCH_UP
+        self._hurry = _HURRY
+        self._free = 0  # so many packets in a row were waited for and handed on at once
+        self.hurried = False
 
     def on_packet(self, t_ask: int, t_wait: int, now: int, media: int) -> tuple[int, int]:
         """(lag, time to hand it on) of a packet that ingest asked for at ``t_ask`` and got ``now``; only from
@@ -241,6 +293,11 @@ class PieceTiming:
             wait = 0
         step = 0 if self._last is None else media - self._last
         new = self._last is None or not -_CLOCK_BACK_NS <= step <= _CLOCK_STEP_NS  # the first packet, or another clock
+        if self._last is None:
+            self._piece = self._mark = now, 0  # the packet that began the piece, and that since which the speed is measured
+            self._empty = now  # when surely nothing waited any more
+            self._then = self._soon = now, 0  # a packet of at least _SPAN_NS ago, and the one that will be that next
+            self._takes = 0.0  # how long it takes to hand on all that came after the first packet
         if new:
             step = 0
             self._behind.reset()
@@ -249,17 +306,49 @@ class PieceTiming:
             self._low, self._high = math.inf, -math.inf  # least and largest of the least delays of the minutes so far
             self._least = self._surely = math.inf  # that of the running one, and what it was at least
             self.drift_ns = 0
+        self._last = media
+        self._run += step
         if new or wait:
             self._came = now  # what is read from here on came no earlier
-        if new or wait >= _PIECE_NS:
-            self._piece = now, media  # the packet that began it
-        self._last = media
+        self._takes += step / self._speed
+        if now - self._soon[0] > _SPAN_NS:
+            self._then, self._soon = self._soon, (now, self._takes)
+        # Sure: the last packets came one by one, or took longer to come than it takes to hand them on
+        sure = wait and (self._free > 3 or now - self._then[0] > _SLOWER * (self._takes - self._then[1]))
+        if sure or wait > _EMPTY_NS:
+            self._empty = now
+        took = now - self._mark[0]
+        if self._empty == now and media >= self._end and took >= (_RATE_NS if sure else self._hurry[0][0]):
+            # What was so twice in a row among the last four times. A packet that came late makes one rate too low and
+            # the next one too high. That is little in a long time: what was measured over so long counts twice, and it
+            # need not be sure that nothing waits. (On a busy host a read may also take long while much still waits. That
+            # would measure the speed of this hand-over. Hence the bound, too.) While it is not known yet, 20 s will do,
+            # and that counts once
+            rate = round((self._run - self._mark[1]) / took, 2)
+            older = took > _LONG_NS and _FAST < rate <= _OLDER  # or so it seems: older video at the start may be why
+            twice = took > _LONG_NS and not older
+            rates = self._rates = (*self._rates, rate, rate)[-4:] if twice else (*self._rates[1:], rate)
+            fast = max(map(min, rates, rates[1:]))
+            self._speed = min(_HURRY[-1][1], _CATCH_UP * fast) if fast > _FAST else _CATCH_UP
+            again = (older or self._hurry is not _HURRY) and fast <= _FAST < max(rates[2:])  # not known yet
+            seems = min(2, _CATCH_UP * max(rates[2:]))
+            self._hurry = ((_AGAIN_NS, seems), (2 * _AGAIN_NS, 2), _HURRY[-1]) if again else _HURRY
+            self._mark = now, self._run
+        if wait >= _PIECE_NS or self._mark[0] == now:  # (when the speed is measured nothing waits, either)
+            self._piece = now, self._run
         self._idle += wait
         lag = self._behind.update(now - self._idle, media)
         due = now
         if lag < _BACKLOG_NS:
             t, m = self._piece
-            due = max(now, min(t + int((media - m) / _CATCH_UP), self._out + int(step / _CATCH_UP)))
+            due, multiple = t + int((self._run - m) / self._speed), self._speed
+            for after, faster in self._hurry:
+                long = max(t, self._empty + after)
+                if due >= long and multiple < faster and media >= self._end:  # (=: what begins a piece is hurried, too)
+                    due, multiple = long + int((due - long) * multiple / faster), faster
+            self.hurried = multiple > _CATCH_UP
+            due = max(now, min(due, self._out + int(step / self._speed)))
+        self._free = self._free + 1 if wait and due == now else 0
         self._idle += due - now
         self._out = due
         self._look_for_drift(now, media, lag)
@@ -525,8 +614,9 @@ def open_segment(url: str, index: int, timeout_s: float = 5.0, camera: bool = Fa
 
 def _is_mjpeg(container: av.container.InputContainer) -> bool:
     """MJPEG is not opened a second time. A multipart one opens with its first picture, and would wait for more of
-    them with hardly any look; in its other forms the connection goes on after a look that was cut off."""
-    return any(s.codec_context.name == "mjpeg" for s in container.streams.video[:1])
+    them with hardly any look; in its other forms the connection goes on after a look that was cut off. Nor is a
+    codec that has no decoder here (PyAV gives it no codec context): a second look finds none either."""
+    return any(s.codec_context is None or s.codec_context.name == "mjpeg" for s in container.streams.video[:1])
 
 
 def _open(url: str, index: int, timeout_s: float, camera: bool, quiet: threading.Event) -> tuple[Segment, str, dict]:
@@ -576,6 +666,9 @@ def _open(url: str, index: int, timeout_s: float, camera: bool, quiet: threading
         quiet.clear()
         raise SourceError(f"no video stream in {mask_url(url)}")
     stream = container.streams.video[0]
+    if stream.codec_context is None:
+        container.close()
+        raise SourceError(f"no decoder for the video codec of {mask_url(url)}: set the camera to H.264, H.265 or MJPEG")
     segment = Segment(container, stream, probe_stream(container, stream), url, index, camera,
                       2 * timeout_s if camera or is_rtsp(url) else math.inf)
     return segment, address, limits
@@ -615,7 +708,13 @@ def _iter_camera(segment: Segment, clock: Clock, stop: threading.Event, lag_wind
                  seen: deque) -> Iterator[PacketItem]:
     """``iter_packets`` for a camera that is not RTSP (``PieceTiming``)."""
     tb = float(segment.time_base)
-    timing = None if segment.untimed else PieceTiming(lag_window_s)
+    # In us. An MP4 camera has a length too: of what FFmpeg had read when it opened. (Or rather the time at which that
+    # ends: some go on counting from when they were switched on.) HLS has none, but begins with some segments, and
+    # rightly so: they are treated like a recording. So is all that has a size: no camera knows its own
+    length = math.inf if segment.playlist or segment.container.size else segment.container.duration
+    start = segment.container.start_time or 0
+    end_ns = 1000 * (length if length > start else start + length) if length else -math.inf
+    timing = None if segment.untimed else PieceTiming(lag_window_s, end_ns)
     pts_ok = not segment.probe.has_b_frames
     # A new connection to an HLS camera starts a few segments back: what earlier ones have read is skipped, up
     # to the last keyframe that they read. A server that plays a recording again and again sends all of them
@@ -628,10 +727,11 @@ def _iter_camera(segment: Segment, clock: Clock, stop: threading.Event, lag_wind
         now = clock.now_ns()
         if stop.is_set():
             return
+        old = old and now < t_skip  # also when no keyframe comes that would end it
         if segment.playlist and packet.is_keyframe:
             # The longer a connection lasts, the more often its MPEG-TS clock began again: FFmpeg counts on
             key = (None if packet.dts is None else packet.dts % _WRAP, zlib.crc32(packet))
-            old = old and key in before and not passed and now < t_skip
+            old = old and key in before and not passed
             passed = key == last
             if not old:
                 seen.append(key)
@@ -654,7 +754,7 @@ def _iter_camera(segment: Segment, clock: Clock, stop: threading.Event, lag_wind
                 if stop.wait((due - now) / 1e9):
                     return
                 now = clock.now_ns()
-        yield PacketItem(packet=packet, t_recv_ns=now - lag_ns, lag_ns=lag_ns)
+        yield PacketItem(packet=packet, t_recv_ns=now - lag_ns, lag_ns=lag_ns, hurried=bool(timing and timing.hurried))
         t_ask = clock.now_ns()
 
 
@@ -664,7 +764,8 @@ def iter_packets(segment: Segment, clock: Clock, stop: threading.Event, pacing: 
 
     * RTSP: ``t_recv`` = read time minus the ingest lag (``LagEstimator`` on the DTS, or on the
       PTS for streams without B-frames), so a backlog in the socket buffer ages the frames
-      instead of hiding behind a late read.
+      instead of hiding behind a late read. With B-frames some of that lag is none of ingest
+      (``BFrameLag``): ``lag_ns`` leaves it out, and ``early_ns`` has it.
     * Any other camera: the time it is handed on minus the time by which ingest itself is behind
       (``PieceTiming``), and just the former for pictures without timestamps (``Segment.untimed``). How
       old a picture was when it came is unknown. ``seen`` holds the keyframes that earlier connections
@@ -682,6 +783,8 @@ def iter_packets(segment: Segment, clock: Clock, stop: threading.Event, pacing: 
     pacer = PacketPacer(clock, stop) if pacing == "realtime" and not segment.rtsp else None
     lag = LagEstimator(lag_window_s) if segment.rtsp and clock.live else None
     pts_ok_for_lag = not segment.probe.has_b_frames
+    behind = None if lag is None or pts_ok_for_lag else BFrameLag(lag_window_s)
+    last_pts = None
     for packet in segment.packets():
         if stop.is_set():
             return
@@ -702,7 +805,17 @@ def iter_packets(segment: Segment, clock: Clock, stop: threading.Event, pacing: 
         if lag is not None:
             lag_ts = packet.dts if packet.dts is not None else (packet.pts if pts_ok_for_lag else None)
             if lag_ts is not None:
-                lag_ns = lag.update(now, int(lag_ts * tb * 1e9))
-                yield PacketItem(packet=packet, t_recv_ns=now - lag_ns, lag_ns=lag_ns)
+                if behind is None and packet.pts is not None:
+                    if last_pts is not None and packet.pts < last_pts:
+                        # The camera was set to B-frames since the open: the DTS lie further before the PTS from here on
+                        # (or its clock was set back, and the estimate starts anew just as well)
+                        behind = BFrameLag(lag_window_s)
+                        lag.reset()
+                    last_pts = packet.pts
+                by_dts = lag_ns = lag.update(now, int(lag_ts * tb * 1e9))
+                if behind is not None and packet.pts is not None:
+                    waited = 0 if segment.t_wait is None else now - segment.t_wait
+                    lag_ns = behind.update(now, int(lag_ts * tb * 1e9), int(packet.pts * tb * 1e9), by_dts, waited)
+                yield PacketItem(packet=packet, t_recv_ns=now - by_dts, lag_ns=lag_ns, early_ns=by_dts - lag_ns)
                 continue
         yield PacketItem(packet=packet, t_recv_ns=now)

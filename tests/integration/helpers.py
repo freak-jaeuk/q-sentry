@@ -61,15 +61,17 @@ def wait_until(pred, timeout: float, step: float = 0.1) -> bool:
     return pred()
 
 
-def hang_camera(cam, pred, timeout: float) -> bool:
-    """Stop the media of a simulated camera (TCP stays open) until ``pred()`` holds, then resume it.
+def hang_camera(cam, c, timeout: float, also=lambda: True) -> bool:
+    """Stop the media of a simulated camera (TCP stays open) until channel ``c`` (its counters) has one
+    more read error than before and ``also()`` holds, then resume it. An earlier read error does not count.
 
     A pause of fixed length can end too early: the reader gives up on a silent H.264 camera only
     after 2 x ``rtsp.timeout_s``, because at the first time limit FFmpeg just hands out the access
     unit it still holds (design doc ch. 4).
     """
     cam.pause_media(float("inf"))
+    before = c.read_errors
     try:
-        return wait_until(pred, timeout)
+        return wait_until(lambda: c.read_errors > before and also(), timeout)
     finally:
         cam.pause_media(0)

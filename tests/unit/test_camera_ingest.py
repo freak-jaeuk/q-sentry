@@ -71,8 +71,10 @@ class FakeCamera:
 
     def __init__(self, clock: Virtual, packets, *, untimed: bool = False, playlist: bool = False,
                  b_frames: bool = False, data=lambda media_s: b"picture", slow_reads=lambda: 0.0,
-                 rtsp: bool = False, buffered: bool = False) -> None:
+                 rtsp: bool = False, buffered: bool = False, duration: int | None = None, size: int | None = None,
+                 start: int = 0) -> None:
         self.clock, self.list, self.data, self.slow_reads, self.buffered = clock, packets, data, slow_reads, buffered
+        self.container = SimpleNamespace(duration=duration, size=size, start_time=None if duration is None else start)
         self.untimed, self.playlist, self.rtsp, self.stream = untimed, playlist, rtsp, self
         self.time_base = Fraction(1, 1000)
         self.probe, self.safe_url = probe_info(b_frames), "http://***@192.0.2.10/live"
@@ -99,7 +101,7 @@ def read(camera: FakeCamera, work_s=0.0, seen=None) -> list[SimpleNamespace]:
     for item in iter_packets(camera, clock, clock, "realtime", seen=seen):
         dts = item.packet.dts
         out.append(SimpleNamespace(t=(clock.t - START_NS) / 1e9, media=None if dts is None else dts / 1000,
-                                   lag=item.lag_ns / 1e9, recv=(item.t_recv_ns - START_NS) / 1e9))
+                                   lag=item.lag_ns / 1e9, recv=(item.t_recv_ns - START_NS) / 1e9, hurried=item.hurried))
         clock.t += int((work_s(out[-1].t) if callable(work_s) else work_s) * 1e9)
     return out
 
@@ -218,7 +220,9 @@ class TimingTests(unittest.TestCase):
         while t < 80:
             often.append((t, t + rng.uniform(0.6, 3.0)))
             t = often[-1][1] + rng.uniform(3, 9)
-        for way, pauses in itertools.product((lambda t: t, in_pieces(0.5), in_pieces(1.6)), ([(20.0, 23.0)], often)):
+        # (After one that begins just when the speed of the camera is measured, this seems to be 0.8, and then 1.25)
+        regular = [(t, t + 3.0) for t in (10, 35, 60, 85)]
+        for way, pauses in itertools.product((lambda t: t, in_pieces(0.5), in_pieces(1.6)), ([(20.0, 23.0)], often, regular)):
             with self.subTest(pauses=len(pauses), first=way(0.0)):
                 items = read(FakeCamera(Virtual(), pictures(120, paused(way, pauses))))
                 self.assertEqual((len(items), max(i.lag for i in items)), (3000, 0.0))
@@ -285,6 +289,222 @@ class TimingTests(unittest.TestCase):
                     passed.append(sum(i.lag <= 0.3 for i in old))  # for fresh ones
                 self.assertLessEqual(passed[1], passed[0])
                 self.assertLess(max(i.t for i in items if i.lag > 0.3), old[-1].t + 0.5)  # caught up: fresh again at once
+
+    def test_timestamps_that_run_too_fast(self):
+        # 30 pictures a second that are numbered as 20, or 60 as 25: handed on at 1.25 times media time they would come
+        # later and later, by 10 s and more in every minute, as soon as two of them have come together once. That lasts
+        # 150 s. What still waits then is handed on at 1.6 times media time, after 240 s at twice and after 300 s at 4 times.
+        # From then on it is known how fast they run, and what a pause of the network holds up is on time again at once. (Up
+        # to 1.5 times this could be older video as well: it is measured once more, and some pictures come a few s late
+        # meanwhile)
+        cameras = ((1.25, 2.1, 180, 210), (1.3, 8, 185, 215), (1.4, 19, 250, 285), (1.5, 28, 325, 340), (2.0, 78, 380, 380),
+                   (2.4, 115, 475, 475))
+        pauses = [(t, t + 0.5) for t in range(490, 640, 50)]
+        # so fast, at most so late, caught up with after, on time from
+        for (rate, late_s, caught_up_s, on_time_s), start_s, fps in itertools.product(cameras, (0.0, 2.0), (25, 60)):
+            with self.subTest(rate=rate, start_s=start_s, fps=fps):
+                arrival = paused(lambda t: max(0.0, t / rate - start_s), pauses)
+                items = read(FakeCamera(Virtual(), pictures(640 * rate, arrival, fps=fps)), work_s=0.002)
+                late = [(i.t, i.t - arrival(i.media)) for i in items]
+                self.assertLess(max(by for _, by in late), late_s)
+                self.assertLess(max(by for t, by in late if t > caught_up_s), 2.2)
+                self.assertLess(max(by for t, by in late if t > on_time_s), 0.6)
+                self.assertLess(max(by for t, by in late if t > on_time_s and not any(a <= t < a + 5 for a, _ in pauses)), 0.1)
+                self.assertEqual({i.hurried for i in items if i.t < 20} | {not i.hurried for i in items if i.t > on_time_s}, {False})
+        # The same when the network stops for 3 s about once a minute. (The speed is often measured from the first picture
+        # after such a pause, or up to it: that is too fast, or too slow)
+        rng = random.Random(1)
+        pauses = [(t, t + 3.0) for t in (a + rng.uniform(0, 20) for a in range(37, 900, 60))]
+        for rate, _, _, on_time_s in cameras:
+            with self.subTest(rate=rate, pauses="3 s a minute"):
+                arrival = paused(lambda t: max(0.0, t / rate - 2.0), pauses)
+                items = read(FakeCamera(Virtual(), pictures(900 * rate, arrival)), work_s=0.002)
+                late = [(i.t, i.t - arrival(i.media)) for i in items if not any(b <= i.t < b + 13 for _, b in pauses)]
+                self.assertLess(max(by for t, by in late if t > on_time_s), 0.1)
+        # Here the second time was too low for such a pause, and a third one is needed: that comes as soon as the second one
+        rng = random.Random(3)
+        pauses = [(t, t + 3.0) for t in (a + rng.uniform(0, 20) for a in range(37, 500, 60))]
+        arrival = paused(lambda t: max(0.0, t / 1.35 - 2.0), pauses)
+        items = read(FakeCamera(Virtual(), pictures(500 * 1.35, arrival)), work_s=0.002)
+        late = [(i.t, i.t - arrival(i.media)) for i in items if not any(b <= i.t < b + 13 for _, b in pauses)]
+        self.assertLess(max(by for t, by in late if t > 235), 5.0)
+        self.assertLess(max(by for t, by in late if t > 285), 0.1)
+        # Pieces of some seconds are spread over four fifths of the time to the next one, as with other cameras
+        for rate, length_s, on_time_s in ((1.2, 4, 0), (1.2, 10, 0), (1.3, 4, 215), (1.3, 10, 240), (1.5, 4, 345), (1.5, 8, 350),
+                                          (2.0, 4, 390), (2.0, 10, 390)):
+            with self.subTest(rate=rate, length_s=length_s):
+                arrival = lambda t: max(0.0, in_pieces(length_s)(t / rate) - 2.0)  # noqa: E731
+                items = read(FakeCamera(Virtual(), pictures(500 * rate, arrival)), work_s=0.002)
+                self.assertLess(largest_gap(items), 5.0)  # also after what was caught up at 4 times media time
+                items = [i for i in items if i.t > on_time_s]
+                self.assertLess(largest_gap(items), 0.2 * length_s + 0.1 if rate > 1.2 else 1.5)
+                self.assertLess(max(i.t - arrival(i.media) for i in items), 0.8 * length_s + (0.1 if rate > 1.2 else 2.5))
+        # Of a relay that begins with its last piece some seconds more wait after 150 s. At 4 times media time at once, the next
+        # piece would be over so soon that the time to the one after it passed for a lost connection: 7 to 9 s for these
+        for rate, length_s, begin in ((1.25, 10, 0.0), (1.25, 12, 0.5), (1.3, 10, 0.7), (1.3, 12, 0.3)):
+            with self.subTest(rate=rate, length_s=length_s, begin=begin):
+                arrival = lambda t: 0.0 if t < length_s * rate else (  # noqa: E731
+                    in_pieces(length_s)(t / rate - (1 - begin) * length_s) - begin * length_s)
+                items = read(FakeCamera(Virtual(), pictures(300 * rate, arrival)), work_s=0.003)
+                self.assertLess(largest_gap(items), 3.8)
+        # Without older video the speed is known after 20 s, and a pause is caught up before 150 s are over
+        arrival = paused(lambda t: t / 1.5, [(30.0, 32.0)])
+        items = read(FakeCamera(Virtual(), pictures(150, arrival)), work_s=0.002)
+        self.assertLess(max(i.t - arrival(i.media) for i in items if i.t > 45), 0.1)
+        # What waits is never handed on at more than 4 times media time: 50 ms between two of 5 pictures a second
+        arrival = paused(lambda t: t / 3.5, [(30.0, 32.0)])
+        items = read(FakeCamera(Virtual(), pictures(200, arrival, fps=5)), work_s=0.002)
+        self.assertGreater(min(b.t - a.t for a, b in zip(items, items[1:]) if 32.1 < a.t < 40), 0.0499)
+        self.assertLess(max(i.t - arrival(i.media) for i in items if i.t > 50), 0.1)
+        # A camera that is set to timestamps that run too fast after ten minutes
+        arrival = paused(lambda t: t if t < 600 else 600 + (t - 600) / 2, [(t, t + 0.5) for t in range(650, 900, 50)])
+        items = read(FakeCamera(Virtual(), pictures(1200, arrival)), work_s=0.002)
+        self.assertLess(max(i.t - arrival(i.media) for i in items), 0.6)
+        # One whose timestamps run even faster from 300 s on: what is known of it is more than the first step already
+        arrival = paused(lambda t: t / 1.5 if t < 450 else 300 + (t - 450) / 3, [(20.0, 21.0), (310.0, 311.0)])
+        items = read(FakeCamera(Virtual(), pictures(1800, arrival)), work_s=0.002)
+        self.assertLess(max(i.t - arrival(i.media) for i in items), 112.0)
+        # The same while it is not known yet whether older video made it look too fast
+        arrival = paused(lambda t: 0.0 if t < 60 else t - 60 if t < 255 else 195 + (t - 255) / 3, [(196.0, 196.5)])
+        items = read(FakeCamera(Virtual(), pictures(1500, arrival, fps=10)), work_s=0.002)
+        self.assertLess(max(i.t - arrival(i.media) for i in items if i.media > 255), 108.0)
+        # And one whose timestamps are put right after 500 s: soon like any other again
+        arrival = lambda t: in_pieces(8)(t / 2 if t < 1000 else t - 500)  # noqa: E731
+        items = [i for i in read(FakeCamera(Virtual(), pictures(1100, arrival)), work_s=0.002) if i.t > 568]
+        self.assertLess(largest_gap(items), 1.7)
+        self.assertEqual({i.hurried for i in items}, {False})
+        # HLS rightly begins with three segments, however long they are: 1.25 times media time all the while
+        items = read(FakeCamera(Virtual(), pictures(600, lambda t: max(0.0, in_pieces(30.0)(t) - 90.0)), playlist=True))
+        self.assertGreater(min(b.t - a.t for a, b in zip(items, items[1:])), 0.0319)  # 0.8 x 40 ms
+        # And when it stops as soon as the speed is known: what was measured over more than 150 s is not forgotten for that
+        for rate, stops_s in (1.5, 303.0), (1.6, 315.0):
+            with self.subTest(rate=rate, stops_s=stops_s):
+                arrival = paused(lambda t: max(0.0, t / rate - 2.0), [(stops_s, stops_s + 5)])
+                items = read(FakeCamera(Virtual(), pictures(400 * rate, arrival)), work_s=0.002)
+                self.assertLess(max(i.t - arrival(i.media) for i in items if i.t > stops_s + 30), 0.1)
+        # And when the clock is put right again and again, from where it goes on just as fast, or when it jumps ahead. (What
+        # a pause of the network holds up after that is on time again soon: the speed is not forgotten at each step)
+        for (rate, on_time_s), clock in itertools.product(((1.3, 185), (2.4, 475)), (
+                lambda t, r: t + t % 1 * (r - 1), lambda t, r: t + t % 20 * (r - 1), lambda t, r: t * r + t // 20 * 60)):
+            with self.subTest(rate=rate, after_30_s=clock(30, rate)):
+                arrival = paused(lambda t: max(0.0, t - 2.0), [(on_time_s + 20, on_time_s + 23)])
+                packets = [(arrival(t), clock(t, rate), k) for _, t, k in pictures(on_time_s + 60, lambda t: t)]
+                late = [(i.t - on_time_s, i.t - a) for i, (a, _, _) in
+                        zip(read(FakeCamera(Virtual(), packets), work_s=0.002), packets)]
+                self.assertLess(max(by for t, by in late if 0 < t < 20 or t > 38), 0.1)
+        # Of pictures that come two, three or five at a time it is never known how fast they run. They are on time from 150 s on,
+        # and that is at more than 1.25 times media time for all of them, also for the one that begins each piece
+        for rate, size in itertools.product((1.6, 2.0), (2, 3, 5)):
+            with self.subTest(rate=rate, size=size):
+                arrival = lambda t: max(0.0, in_pieces(size / 25)(t / rate) - 2.0)  # noqa: E731
+                items = read(FakeCamera(Virtual(), pictures(400 * rate, arrival, fps=25 / rate)), work_s=0.002)
+                self.assertEqual({i.hurried for i in items if i.t > 155}, {True})
+
+    def test_older_video_at_the_start(self):
+        # Half a minute and more is spread out like a piece, until nothing waits any more. In particular, no
+        # silence is longer than after any other piece: after 5 s it passes for a lost connection, and a new one would
+        # begin with the older video again
+        for start_s, length_s in ((20, 14), (30, 10), (30, 12), (35, 9), (37, 5)):
+            with self.subTest(start_s=start_s, length_s=length_s):
+                arrival = lambda t: 0.0 if t < start_s else in_pieces(length_s)(t - start_s)  # noqa: E731
+                items = read(FakeCamera(Virtual(), pictures(400, arrival)), work_s=0.003)
+                self.assertLess(largest_gap(items), 0.2 * length_s + 0.05)
+                self.assertGreater(min(b.t - a.t for a, b in zip(items, items[1:])), 0.0319)  # 0.8 x 40 ms
+        # What still waits after 150 s is handed on a little faster, after 240 s at twice and after 300 s at 4 times media time.
+        # If the last began sooner, these relays would be silent for more than 5 s as soon as they have been caught up with
+        for start_s, length_s, begin in ((50, 12, 0.5), (60, 11, 0.0), (70, 10, 0.25), (75, 8, 0.0), (85, 12, 0.5),
+                                         (100, 8, 0.0), (120, 10, 0.5), (130, 10, 0.25), (150, 9, 0.5)):
+            with self.subTest(start_s=start_s, length_s=length_s, begin=begin):
+                arrival = lambda t: 0.0 if t < start_s else (  # noqa: E731
+                    in_pieces(length_s)(t - start_s + begin * length_s) - begin * length_s)
+                items = read(FakeCamera(Virtual(), pictures(start_s + 330, arrival)), work_s=0.003)
+                self.assertLess(largest_gap(items), 4.96)
+        # Nor are they taken for cameras whose timestamps run too fast once they have been caught up with. Of pieces that are
+        # not equally long a short one would be over so soon then that the time to the next one passed for a lost connection.
+        # (The last ones do run too fast, but so little that they would be on time anyway)
+        for least_s, most_s, start_s, seed, rate in (
+                (9, 11, 75, 8, 1), (9, 11, 90, 3, 1), (7, 10, 60, 3, 1), (7, 10, 75, 5, 1), (11.5, 12.5, 90, 5, 1),
+                (7, 10, 120, 8, 1), (9, 11, 150, 4, 1), (10, 12, 45, 5, 1.2), (10, 12, 30, 23, 1.2), (10, 12, 30, 25, 1.25)):
+            with self.subTest(least_s=least_s, most_s=most_s, start_s=start_s, seed=seed, rate=rate):
+                rng = random.Random(seed)
+                ends = itertools.accumulate([rng.uniform(0, most_s)] + [rng.uniform(least_s, most_s) for _ in range(60)])
+                later = in_pieces_that_end(ends)
+                arrival = lambda t: 0.0 if t < start_s * rate else later(t / rate - start_s)  # noqa: E731
+                items = read(FakeCamera(Virtual(), pictures((start_s + 330) * rate, arrival, fps=12.5)), work_s=0.003)
+                self.assertLess(largest_gap(items), 4.5)
+        items = read(FakeCamera(Virtual(), pictures(500, lambda t: max(0.0, t - 160.0))))
+        steps = [(a.t, b.t - a.t) for a, b in zip(items, items[1:])]
+        for until_s, least_s in ((149, 0.0319), (239, 0.0249), (299, 0.0199), (302, 0.0099)):
+            self.assertGreater(min(step for t, step in steps if t < until_s), least_s)
+        self.assertLess(max(i.t - (i.media - 160) for i in items if i.t > 304), 0.05)
+        # Not so the pictures of a recording, which has a length or a size. (FFmpeg gives a length of an MP4 camera too: of
+        # what it had read when it opened, or the time at which that ends, on a clock that began when the camera was
+        # switched on)
+        for known, seconds in (({}, (180, 190)), ({"duration": 840_000}, (180, 190)),
+                               ({"duration": 3600_840_000, "start": 3600_000_000}, (180, 190)),
+                               ({"duration": 400_000_000}, (235, 245)), ({"size": 90_000_000}, (235, 245)),
+                               ({"duration": 400_000_000, "start": 3600_000_000}, (235, 245))):
+            with self.subTest(known=known):
+                first = known.get("start", 0) / 1e6
+                packets = [(at, first + t, key) for at, t, key in pictures(400, lambda t: max(0.0, t - 60.0))]
+                items = read(FakeCamera(Virtual(), packets, **known))
+                caught_up = next(i.t for i in items if i.media - first > 60 and i.t - (i.media - first - 60) < 0.05)
+                self.assertTrue(seconds[0] < caught_up < seconds[1], caught_up)
+                self.assertEqual({i.hurried for i in items if 151 < i.t < 155}, {caught_up < 200})
+                self.assertFalse(any(i.hurried for i in items if i.t < 149 or i.t > caught_up + 1))
+                self.assertGreater(min(b.t - a.t for a, b in zip(items, items[1:]) if a.t < caught_up - 1),
+                                   0.0249 if caught_up < 200 else 0.0319)
+
+    def test_pieces_of_uneven_length(self):
+        # A long piece after a short one looks like timestamps that run a little too fast, sometimes twice in a row. If the
+        # pieces were over sooner for that, the time to the next one might pass for a lost connection (5 s)
+        for least_s, most_s, seed in ((6, 9.7, 0), (6, 9.7, 2), (10, 12.9, 2), (10, 12.9, 3), (10, 14, 2)):
+            with self.subTest(least_s=least_s, most_s=most_s, seed=seed):
+                rng = random.Random(seed)
+                arrival = in_pieces_that_end(itertools.accumulate(rng.uniform(least_s, most_s) for _ in range(800)))
+                items = read(FakeCamera(Virtual(), pictures(3600, arrival, fps=5, gop=10)), work_s=0.003)
+                self.assertLess(largest_gap(items), most_s - 0.8 * least_s + 0.15)
+
+    def test_older_video_on_a_busy_host(self):
+        # Some reads take long although the packet is there. While pictures wait, that says nothing about the camera: the
+        # speed of this hand-over would pass for that of its timestamps and go up. Then a piece is over sooner, and the
+        # silence after it is longer: more than 5 s is a lost connection. And what was measured so soon is wrong for long
+        for seed, (share, least_s, most_s) in itertools.product(
+                range(4), ((0.05, 0.005, 0.05), (0.005, 0.02, 0.06), (0.001, 0.02, 0.06), (0.2, 0.01, 0.04), (0.02, 0.02, 0.2))):
+            rng = random.Random(seed)
+            slow = lambda: rng.uniform(least_s, most_s) if rng.random() < share else 0.0  # noqa: E731
+            with self.subTest(seed=seed, share=share, older_s=30):
+                arrival = lambda t: 0.0 if t < 30 else in_pieces(14)(t - 30)  # noqa: E731
+                items = read(FakeCamera(Virtual(), pictures(200, arrival), slow_reads=slow), work_s=0.003)
+                self.assertLess(largest_gap(items), 5.0 if most_s > 0.1 else 3.0)
+            with self.subTest(seed=seed, share=share, rate=2.0):
+                rng.seed(seed)
+                fps = 12 if most_s > 0.1 else 25  # (or too much of the time is lost)
+                arrival = lambda t: max(0.0, t / 2 - 2.0)  # noqa: E731
+                items = read(FakeCamera(Virtual(), pictures(900, arrival, fps=fps), slow_reads=slow), work_s=0.002)
+                self.assertLess(max(i.t - arrival(i.media) for i in items), 80.0)
+                self.assertLess(max(i.t - arrival(i.media) for i in items if i.t > 425), 1.0)
+        # Where some reads take up to 0.4 s, such a read does not tell either that nothing waits any more
+        for seed, (share, least_s, most_s), older_s in itertools.product(
+                range(2), ((0.01, 0.05, 0.3), (0.003, 0.1, 0.4)), (30, 36)):
+            with self.subTest(seed=seed, share=share, older_s=older_s):
+                rng = random.Random(seed)
+                slow = lambda: rng.uniform(least_s, most_s) if rng.random() < share else 0.0  # noqa: E731
+                arrival = lambda t: 0.0 if t < older_s else in_pieces(15)(t - older_s)  # noqa: E731
+                items = read(FakeCamera(Virtual(), pictures(200, arrival), slow_reads=slow), work_s=0.003)
+                self.assertLess(largest_gap(items), 4.0)
+
+    def test_a_busy_host_makes_no_recording_faster(self):
+        # A recording is there at once, all of it, and is handed on at 1.25 times media time. Some reads take long all the
+        # same. They look like waits, and the speed "of the camera" between two of them is that of the hand-over itself
+        for share, most_s in ((0.001, 0.02), (0.01, 0.02), (0.05, 0.05), (0.02, 0.2), (0.001, 0.6)):
+            for known, fastest in (({"duration": 900_000_000}, 1.25), ({"size": 200_000_000}, 1.25), ({}, 4)):
+                with self.subTest(share=share, most_s=most_s, known=known):  # (a server may tell neither)
+                    rng = random.Random(3)
+                    slow = lambda: rng.uniform(0.003, most_s) if rng.random() < share else 0.0  # noqa: E731
+                    items = read(FakeCamera(Virtual(), pictures(900, lambda t: 0.0), slow_reads=slow, **known), work_s=0.003)
+                    for a, b in zip(items, items[500:]):  # 20 s of video
+                        self.assertGreater(b.t - a.t, 0.8 * 20 / fastest)
 
     def test_a_busy_host(self):
         # Reads take longer now and then, because the thread gets no CPU or interpreter lock. Inside a piece that must
@@ -451,7 +671,7 @@ class TimingTests(unittest.TestCase):
                                    (slow, lambda t: 1.05 * t, 60),  # whose pictures are waited for for some ms only
                                    (old, lambda t: 0.0, 25), (old, lambda t: in_pieces(0.5)(t / 2), 25)):
             with self.subTest(text=text, fps=fps), self.assertLogs(source.log, "WARNING") as logs:
-                items = read(FakeCamera(Virtual(), pictures(1000, arrival, fps=fps)), work_s=0.005)
+                items = read(FakeCamera(Virtual(), pictures(1000, arrival, fps=fps), duration=1_000_000_000), work_s=0.005)
                 self.assertEqual(max(i.lag for i in items), 0.0)
             self.assertEqual(len(logs.output), 1)
             by_s, what = logs.output[0].split(say)[1].split(" s ", 1)
@@ -564,6 +784,27 @@ class PlaylistTests(unittest.TestCase):
         again = self.read(recording, seen)
         self.assertEqual((again[0].media, again[-1].media, len(again)), (30.0, 99.96, 1750))
 
+    def test_a_keyframe_that_does_not_come(self):
+        # For FFmpeg an I-picture of H.264 without IDR and recovery point is no keyframe. Of an encoder that sends an IDR only
+        # when it starts nothing was analysed any more once it had been read and the connection was made again
+        for known in (True, False):  # does the new connection begin with that keyframe, or behind it?
+            with self.subTest(known=known):
+                seen = deque(maxlen=100)
+                self.assertEqual(len(self.read(self.segments(0, 3), seen)), 150)
+                later = [(max(0.0, i / 25 - 2), 4 + i / 25, known and i == 0) for i in range(2500)]
+                again = self.read(later, seen)
+                self.assertEqual((len(again), again[:1] and round(again[0].t, 2)), (2500 - 32 * 25, 30.0))
+
+    def test_a_camera_that_sends_only_keyframes(self):
+        # Its last three segments hold many of them. When the first were forgotten all came again with every connection, and a
+        # camera that had stopped looked alive
+        for fps, segment_s in ((25, 20), (30, 12), (60, 6), (60, 20)):
+            with self.subTest(fps=fps, segment_s=segment_s):
+                runner = channel.ChannelRunner(ChannelConfig("c", "http://192.0.2.10/s"), 0, transport=None, clock=LiveClock(),
+                                               resizer=None, counters=ChannelCounters("c"), rtsp=RtspConfig())
+                seen, packets = runner._seen, pictures(3 * segment_s, lambda t: 0.0, fps=fps, gop=1)
+                self.assertEqual([len(self.read(packets, seen)) for _ in range(3)], [len(packets), 0, 0])
+
     def test_a_playlist_that_is_read_late_is_no_backlog(self):
         # FFmpeg looks at the list every few seconds, so a segment of 2 s waits there for up to 2 s, for a different time each
         rng = random.Random(2)
@@ -575,6 +816,13 @@ class PlaylistTests(unittest.TestCase):
         # A reader that is too slow sees it all the same
         items = read(FakeCamera(Virtual(), packets, playlist=True), work_s=0.06)
         self.assertGreater(next(i.lag for i in items if i.media > 20), 5.0)
+
+    def test_long_segments(self):
+        # A server with segments of half a minute rightly begins with more than a minute of video. What waits is handed on
+        # at 1.25 times media time all the same, all of it: any faster, and nothing would come for the longer afterwards
+        items = self.read(pictures(600, lambda t: max(0.0, in_pieces(30.0)(t) - 90.0)), deque(maxlen=100))
+        self.assertEqual(min(round(b.t - a.t, 4) for a, b in zip(items, items[1:])), 0.032)
+        self.assertLess(largest_gap(items), 6.1)
 
     def test_the_time_of_the_camera_began_again(self):
         # MPEG-TS counts to 2^33 (26.5 h). FFmpeg counts on as long as a connection lasts; a new one has small numbers again
@@ -1000,6 +1248,22 @@ class OpenTests(unittest.TestCase):
             self.assertEqual((asked, quiet.is_set(), containers[0].close.call_count), (looks, False, 0))
             self.assertIs(segment.container, containers[0])
 
+    def test_a_codec_without_a_decoder(self):
+        # AVS3, or a name in the SDP that FFmpeg does not know. PyAV gives such a stream no codec context: the channel counted a
+        # crash, its status said 'AttributeError', and the connection stayed open until Python's garbage collector found it
+        web = "http://192.0.2.10/s"
+        for url, camera, took_s in ((web, True, 1.0), (web, True, 9.0), ("rtsp://user:s3cret@192.0.2.10/s", True, 9.0),
+                                    (web, False, 1.0), ("/data/a.mp4", False, 1.0)):
+            with self.subTest(url=url, camera=camera, took_s=took_s):
+                container, quiet, now = self.container(), threading.Event(), [100.0]
+                container.streams.video[0].codec_context = None
+                with mock.patch.object(source.av, "open", side_effect=lambda *a, **k: now.append(now[-1] + took_s) or container) as opened, \
+                        mock.patch.object(source, "time", SimpleNamespace(monotonic=lambda: now[-1])), \
+                        self.assertRaisesRegex(SourceError, "^no decoder for the video codec of ") as error:
+                    open_segment(url, 0, 4.0, camera=camera, quiet=quiet)
+                self.assertNotIn("s3cret", str(error.exception))
+                self.assertEqual((opened.call_count, container.close.call_count, quiet.is_set()), (1, 1, False))
+
     def test_the_limit_without_a_picture(self):
         with mock.patch.object(source.av, "open", return_value=self.container()), \
                 mock.patch.object(source, "probe_stream", return_value=probe_info()):
@@ -1195,12 +1459,13 @@ PICTURE = SimpleNamespace(pts=None)  # one that the decoder gives; without a tim
 
 class StatusTests(unittest.TestCase):
     def run_channel(self, url: str, connection, decode=lambda packet: [], loop: bool = False, clock=LiveClock, fails=(),
-                    **stream) -> ChannelCounters:
+                    step_down: bool = True, **stream) -> ChannelCounters:
         """A channel until its stop event is set; ``connection(runner)`` gives the packets of each connection.
         ``fails``: which attempts to connect fail (0, 1, ...). ``self.seen``: what the channel remembers of an HLS camera."""
         counters, calls, self.quiet = ChannelCounters("c"), itertools.count(1), []
         runner = channel.ChannelRunner(ChannelConfig("c", url, loop), 0, transport=None, resizer=None, clock=clock(),
-                                       counters=counters, rtsp=RtspConfig(backoff_initial_s=0.001, backoff_max_s=0.001))
+                                       counters=counters, rtsp=RtspConfig(backoff_initial_s=0.001, backoff_max_s=0.001),
+                                       overload_step_down=step_down)
         segment = SimpleNamespace(**{"stream": None, "time_base": Fraction(1, 25), "untimed": False, "probe": probe_info(),
                                      "close": lambda: None, **stream})
         decoder = SimpleNamespace(decode=decode, errors=0, corrupt_frames=0, monitor=SimpleNamespace(done=False), describe=dict)
@@ -1347,6 +1612,51 @@ class StatusTests(unittest.TestCase):
             packet = av.Packet(b"picture")
             packet.pts, packet.is_keyframe = i, i % 50 == 0
             yield PacketItem(packet=packet, t_recv_ns=t_recv_ns(i))
+
+    def test_a_camera_in_a_hurry(self):
+        # At 4 times media time 20 samples a second come, and the other cameras would pay for them: 1.5 times as many as
+        # usual are analysed, after a second's worth at once. Not so with pipeline.overload_step_down: false
+        for hurried, step_down, left_out in ((False, True, 0), (True, True, 58), (True, False, 0)):
+            now = [1.0]
+
+            def connection(runner):
+                runner.transport, runner.resizer = mock.Mock(**{"acquire.return_value": None}), mock.Mock()  # (no slot: counted)
+                for item in self.packets(500):
+                    item.hurried = hurried
+                    now[0] += 0.01
+                    yield item
+                runner.stop_event.set()
+
+            clock = SimpleNamespace(monotonic_ns=lambda: int(now[0] * 1e9), monotonic=lambda: now[0])
+            with self.subTest(hurried=hurried, step_down=step_down), mock.patch.object(channel, "time", clock):
+                c = self.run_channel("http://192.0.2.10/s", connection,
+                                     lambda p: [SimpleNamespace(pts=p.pts, width=64, height=64, key_frame=False)] if p else [],
+                                     step_down=step_down)
+                self.assertEqual((c.samples, c.dropped_rate, c.dropped_no_slot), (100, left_out, 100 - left_out))
+
+    def test_what_is_behind_and_what_only_seems_so(self):
+        # early_ns: the picture only seems late, by its timestamps (B-frames); lag_ns: ingest is behind. Each picture comes
+        # out of the decoder with the next packet, 40 ms later
+        for early_ms, lag_ms in ((400, 0), (0, 400)):
+            sent, held = [], []
+
+            def connection(runner):
+                runner.resizer, runner.transport = mock.Mock(), SimpleNamespace(
+                    acquire=lambda **kw: SimpleNamespace(array=None), publish=lambda lease, m: sent.append(m))
+                start = time.monotonic_ns()
+                for item in self.packets(50, lambda i: start + i * 40 * MS):
+                    item.early_ns, item.lag_ns = early_ms * MS, lag_ms * MS
+                    yield item
+                runner.stop_event.set()
+
+            def decode(packet):
+                held.append(SimpleNamespace(pts=packet.pts, width=64, height=64, key_frame=False) if packet else None)
+                return [f for f in held[-2:-1] if f]
+
+            with self.subTest(early_ms=early_ms, lag_ms=lag_ms):
+                c = self.run_channel("rtsp://192.0.2.10/s", connection, decode)
+                self.assertEqual({m.reorder_ns for m in sent}, {(40 + early_ms) * MS})
+                self.assertEqual((c.ingest_lag_ms, c.last_degrade_ns > 0), (lag_ms, lag_ms > 0))
 
     def test_every_connection_starts_anew(self):
         # RTSP or not: the grid of the samples and the packet ring begin again, what the decoder holds is handed on, the

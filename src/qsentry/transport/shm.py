@@ -149,7 +149,8 @@ from .base import FrameLease, ReceivedFrame, TransportStats
 
 log = logging.getLogger(__name__)
 
-PROTOCOL_VERSION = 4  # 2: drop records (DROP_SLOT) and FEEDBACK; 3: COMMAND and COMMAND_RESULT; 4: REPORT_PART
+PROTOCOL_VERSION = 5  # 2: drop records (DROP_SLOT) and FEEDBACK; 3: COMMAND and COMMAND_RESULT; 4: REPORT_PART;
+# 5: reorder_ns in PUBLISH
 SHM_DIR = Path("/dev/shm")
 SEGMENT_MODE = 0o660
 SOCKET_MODE = 0o660
@@ -219,8 +220,8 @@ _HELLO_FMT = struct.Struct("<BHIQiIIIIQQQBB")
 _WELCOME_FMT = struct.Struct("<BHiI")
 # PUBLISH: type, flags, resize mode, len(channel id), len(capture source), slot, channel_idx,
 # seq, pts, pts_s, t_recv_ns, t_capture_ns, t_sampled_ns, t_publish_ns, src_w, src_h, dst_w,
-# dst_h, scale_x, scale_y, pad_x, pad_y, publish counter; then channel id and capture source.
-_PUBLISH_FMT = struct.Struct("<BBBBBIIqqdqqqqIIIIddiiQ")
+# dst_h, scale_x, scale_y, pad_x, pad_y, reorder_ns, publish counter; then channel id and capture source.
+_PUBLISH_FMT = struct.Struct("<BBBBBIIqqdqqqqIIIIddiiqQ")
 # RELEASE: type, count, then count x uint32 slot index.
 _RELEASE_FMT = struct.Struct("<BH")
 _RELEASE_ONE = struct.Struct("<BHI")
@@ -700,7 +701,7 @@ class _PublishCodec:
             _T_PUBLISH, _FLAG_KEYFRAME if meta.keyframe else 0, _MODE_CODE[mode], len(cid), len(src),
             slot, meta.channel_idx, meta.seq, meta.pts, meta.pts_s, meta.t_recv_ns, meta.t_capture_ns,
             meta.t_sampled_ns, t_publish_ns, r.src_w, r.src_h, r.dst_w, r.dst_h, r.scale_x, r.scale_y,
-            r.pad_x, r.pad_y, count,
+            r.pad_x, r.pad_y, meta.reorder_ns, count,
         )
         return head + cid + src
 
@@ -710,7 +711,8 @@ class _PublishCodec:
         if len(data) < n:
             raise _ProtocolError(f"PUBLISH of {len(data)} bytes is too short")
         (_, flags, mode, n_cid, n_src, slot, channel_idx, seq, pts, pts_s, t_recv, t_capture, t_sampled,
-         t_publish, src_w, src_h, dst_w, dst_h, scale_x, scale_y, pad_x, pad_y, count) = _PUBLISH_FMT.unpack_from(data)
+         t_publish, src_w, src_h, dst_w, dst_h, scale_x, scale_y, pad_x, pad_y, reorder_ns,
+         count) = _PUBLISH_FMT.unpack_from(data)
         if len(data) != n + n_cid + n_src:
             raise _ProtocolError("PUBLISH length does not match its string lengths")
         channel_id = self._decode_str(data[n:n + n_cid])
@@ -729,7 +731,7 @@ class _PublishCodec:
         meta = SampleMeta(
             channel_id=channel_id, channel_idx=channel_idx, seq=seq, pts=pts, pts_s=pts_s, t_recv_ns=t_recv,
             t_capture_ns=t_capture, capture_source=source, t_sampled_ns=t_sampled, resize=resize,
-            keyframe=bool(flags & _FLAG_KEYFRAME),
+            keyframe=bool(flags & _FLAG_KEYFRAME), reorder_ns=reorder_ns,
         )
         return slot, meta, count, t_publish
 
@@ -738,7 +740,7 @@ class _PublishCodec:
 # in SampleMeta or ResizeInfo cannot be dropped silently on the way between processes.
 CODEC_FIELDS = {
     "SampleMeta": ("channel_id", "channel_idx", "seq", "pts", "pts_s", "t_recv_ns", "t_capture_ns",
-                   "capture_source", "t_sampled_ns", "resize", "keyframe"),
+                   "capture_source", "t_sampled_ns", "resize", "keyframe", "reorder_ns"),
     "ResizeInfo": ("mode", "src_w", "src_h", "dst_w", "dst_h", "scale_x", "scale_y", "pad_x", "pad_y"),
 }
 

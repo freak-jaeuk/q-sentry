@@ -401,8 +401,8 @@ class MediaWorker:
 
     def start(self) -> None:
         if not self._started:
+            self._thread.start()  # (this may fail)
             self._started = True
-            self._thread.start()
 
     # ------------------------------------------------------------------ MediaService
     def request(self, req: MediaRequest) -> bool | MediaRefusal:

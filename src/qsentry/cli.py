@@ -130,14 +130,18 @@ def _run_pipeline(cfg: AppConfig, duration: float | None) -> dict:
     stop_requested = {"flag": False}
 
     def _on_signal(signum, _frame):
-        stop_requested["flag"] = True
-        pipeline.stop_event.set()
+        # Once only: Event.set() takes a lock, and a second signal that comes while this thread is inside it (here
+        # or in stop() below) would wait for that lock for ever.
+        if not stop_requested["flag"]:
+            stop_requested["flag"] = True
+            pipeline.stop_event.set()
 
     old = {s: signal.signal(s, _on_signal) for s in (signal.SIGINT, signal.SIGTERM)}
     try:
         pipeline.start()
         pipeline.wait(duration)
     finally:
+        stop_requested["flag"] = True  # stop() sets the event itself
         pipeline.stop()
         for s, h in old.items():
             signal.signal(s, h)
@@ -217,10 +221,18 @@ def _read_address() -> str:
     """The address for ``probe -``: a line of standard input. What is typed on a terminal is not shown."""
     text = ""
     if sys.stdin is not None and sys.stdin.isatty():
-        from getpass import getpass
+        import warnings
+        from getpass import GetPassWarning, getpass
+
+        from .common.config import ConfigError
 
         try:
-            text = getpass("camera address (not shown): ")
+            with warnings.catch_warnings():  # it only warns before it reads with the echo on
+                warnings.simplefilter("error", GetPassWarning)
+                text = getpass("camera address (not shown): ")
+        except GetPassWarning:
+            raise ConfigError("this terminal would show the address while it is typed. Give it through a pipe, or the "
+                              "config with -c") from None
         except EOFError:
             pass
     elif sys.stdin is not None:  # None: started with a closed standard input
@@ -258,6 +270,7 @@ def _probe_source(args) -> tuple[str, float, bool]:
         raise ConfigError(_SECRET_ARGUMENT + "Give it in one of these ways:\n"
                           "  python3 -m qsentry probe -                        then type or paste it (it is not shown)\n"
                           "  python3 -m qsentry probe -c CONFIG --channel ID   the address in a config file\n"
+                          "Through 'ssh HOST ...' or 'docker exec -i ...' what you type is shown, unless you add their option -t\n"
                           "Your shell may have kept this command in its history")
     check_url(url, "url", ".")
     return url, RtspConfig().timeout_s if args.timeout is None else args.timeout, False
@@ -518,8 +531,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     pr = sub.add_parser("probe", help="open a stream or file and print what was found")
     pr.add_argument("url", nargs="?", metavar="address",
-                    help="address or file; '-' reads the address from standard input and does not show it. An address "
-                         "with a password is refused here, because every user can read a command line")
+                    help="address or file; '-' reads the address from standard input and does not show it (through ssh only "
+                         "with -t, through docker exec only with -it). An address with a password is refused here, because "
+                         "every user can read a command line")
     pr.add_argument("-c", "--config", help="probe a channel of this config")
     pr.add_argument("--channel", metavar="ID", help="which channel of the config (not needed if only one is enabled)")
     pr.add_argument("--timeout", type=float, default=None,

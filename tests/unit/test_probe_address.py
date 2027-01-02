@@ -20,8 +20,10 @@ import termios
 import threading
 import time
 import unittest
+import warnings
 from contextlib import redirect_stderr, redirect_stdout
 from fractions import Fraction
+from getpass import GetPassWarning
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -86,6 +88,7 @@ class AddressTests(ProbeCase):
                 self.assertIn("every user of this computer can read the command line", r.err)
                 self.assertIn("qsentry probe -  ", r.err)
                 self.assertIn("qsentry probe -c CONFIG --channel ID", r.err)
+                self.assertIn("option -t", r.err)  # without it ssh gives no terminal, and the local one shows what is typed
                 self.assertNotIn(PW, r.err)
                 self.assertNotIn("192.0.2.10", r.err)
 
@@ -140,6 +143,16 @@ class AddressTests(ProbeCase):
         with mock.patch("getpass.getpass", side_effect=KeyboardInterrupt):
             self.assertEqual(self.probe("-", stdin=Terminal()).code, 130)
 
+    def test_a_terminal_that_cannot_hide_the_typing(self):
+        def getpass(prompt):  # the real one warns there, and then reads the address with the echo on
+            warnings.warn("Can not control echo on the terminal.", GetPassWarning)
+            return f"rtsp://admin:{PW}@192.0.2.10/s"
+
+        with mock.patch("getpass.getpass", getpass):
+            r = self.probe("-", stdin=Terminal())
+        self.assertEqual((r.code, r.opened), (2, []))
+        self.assertIn("this terminal would show the address", r.err)
+
     def test_a_channel_of_a_config(self):
         cam1, cam2 = f"rtsp://admin:{PW}@192.0.2.10/s", f"http://admin:{PW}@192.0.2.11/v.mjpg"
         two = self.config({"id": "cam1", "url": cam1}, {"id": "cam2", "url": cam2}, rtsp={"timeout_s": 7})
@@ -193,6 +206,16 @@ class AddressTests(ProbeCase):
                 self.assertEqual(main(["run", "-c", str(path)]), 2, data[:30])
             self.assertIn("is not a valid YAML text", err.getvalue())
 
+    def test_unknown_keys_that_are_not_all_text(self):  # YAML reads '1:' as a number and 'on:' as true
+        path = self.dir / "site.yaml"
+        for section in ("rtsp: {1: a, typo: b}", "1: a\ntypo: b", "tracker: {on: true, typo: b}"):
+            path.write_text(f"{section}\nchannels: [{{id: cam1, url: 'rtsp://192.0.2.10/s'}}]\n")
+            with self.subTest(section=section):
+                r = self.probe("-c", str(path))
+                self.assertEqual((r.code, r.opened), (2, []))
+                self.assertIn("unknown ", r.err)
+                self.assertIn("'typo'", r.err)
+
     def test_standard_input_that_is_no_text(self):
         r = self.probe("-", stdin=io.TextIOWrapper(io.BytesIO(b"rtsp://admin:\xff@192.0.2.10/s\n"), encoding="utf-8"))
         self.assertEqual((r.code, r.opened), (2, []))
@@ -218,7 +241,7 @@ class AddressTests(ProbeCase):
     def test_the_help_names_the_ways(self):
         with redirect_stdout(io.StringIO()) as out, self.assertRaises(SystemExit):
             build_parser().parse_args(["probe", "--help"])
-        for text in ("standard input", "--config", "--channel", "password"):
+        for text in ("standard input", "--config", "--channel", "password", "ssh only with -t", "docker exec only with -it"):
             self.assertIn(text, " ".join(out.getvalue().split()))
 
     def test_ctrl_c_is_its_own_only_while_it_reads(self):

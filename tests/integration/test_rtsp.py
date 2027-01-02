@@ -1,4 +1,4 @@
-"""RTSP ingest against the simulated camera: streaming, outages, credentials (MUST-01 AC2, AC6)."""
+"""RTSP ingest against the simulated camera: streaming, outages, credentials (MUST-01 AC2, AC6), B-frames."""
 
 import io
 import json
@@ -7,9 +7,14 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
+
+import av
 
 from tests.integration.helpers import CLIPS, channel, results_text, run_pipeline, wait_until
+from tests.integration.test_events_p2fix_a_pipeline import ScriptedDetector
 from qsentry.common.masking import MaskingFilter
+from http_sim_camera import HttpCamera
 from rtsp_sim_camera import SimCamera
 
 PASSWORD = "Cam-Pa55-9f3a"
@@ -111,6 +116,51 @@ class RtspTests(unittest.TestCase):
         for text in (status_text, self.log_buffer.getvalue()):
             self.assertNotIn("Wrong-Secret-77", text)
             self.assertNotIn(PASSWORD, text)
+
+
+def slower(clip: Path, fps: int, out: Path) -> str:
+    """The clip (25 pictures a second) with so many pictures a second."""
+    with av.open(str(clip)) as src, av.open(str(out), "w") as dst:
+        video = dst.add_stream_from_template(src.streams.video[0])
+        for p in src.demux(video=0):
+            if p.size:
+                p.pts, p.dts, p.duration = p.pts * 25 // fps, p.dts * 25 // fps, p.duration * 25 // fps
+                p.stream = video
+                dst.mux(p)
+    return str(out)
+
+
+class BFrameTests(unittest.TestCase):
+    @mock.patch("qsentry.app.OpenVINODetector", ScriptedDetector)  # finds nobody, at once: a busy host is too slow for the model
+    @mock.patch("tests.integration.test_events_p2fix_a_pipeline.script", lambda *_: [])
+    def test_the_wait_for_a_later_picture_is_no_overload(self):
+        # The decoder gives a picture out only when the B-frames before it have come. With 10 pictures a second that takes
+        # 0.4 s for every third one. They used to be thrown away as too old, and counted as overload. The same when a
+        # camera sends several pictures at once: by their timestamps the first ones seem to come late (by 0.4 s with 5 a second)
+        with tempfile.TemporaryDirectory() as d:
+            ten, five = (slower(CLIPS / "people_720p25_ibbp.mp4", fps, Path(d) / f"{fps}.mp4") for fps in (10, 5))
+            cams = {"rtsp": SimCamera(ten).start(), "at_once": SimCamera(five, at_once=True).start(),
+                    "ts": HttpCamera(ten, "ts").start()}
+            for cam in cams.values():
+                self.addCleanup(cam.stop)
+            seen = []
+
+            def scenario(p):
+                for samples in (25, 75):  # a busy host is late at the start: FFmpeg hands out at once what it has looked at
+                    self.assertTrue(wait_until(lambda: min(c.samples for c in p.counters) >= samples, 40), "no samples")
+                    seen.append({c["channel_id"]: c for c in p.status()["channels"]})
+
+            raw = {"pipeline": {"mode": "live", "overload_step_down": False},  # (for a slow start it would go down here too)
+                   "channels": [{"id": name, "url": cam.url()} for name, cam in cams.items()]}
+            _, lines = run_pipeline(raw, Path(d) / "out", duration=0, during=scenario)
+        for name in cams:
+            with self.subTest(camera=name):
+                c = {key: seen[1][name][key] - seen[0][name][key]
+                     for key in ("samples", "late", "late_b_frames", "dropped_age", "dropped_no_slot")}
+                self.assertLessEqual(c["dropped_age"] + c["dropped_no_slot"] + c["late"] - c["late_b_frames"], c["samples"] // 5, c)
+                self.assertGreater(c["late_b_frames"], c["samples"] // 10, c)  # the deadline counts from the receipt all the same
+                waits = [x["perf"].get("reorder_ms", 0) for x in lines if x["ch"] == name and x["status"] == "ok"]
+                self.assertGreater(max(waits), 350)
 
 
 if __name__ == "__main__":

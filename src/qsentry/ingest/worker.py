@@ -11,8 +11,9 @@ spec's ``shm_mode``: 0600 in the built-in layout, the transport default when abs
 ``report_interval_s`` it sends a REPORT with its channels' ingest-owned counters
 (``ChannelCounters.ingest_report``), its process CPU time and its producer statistics; the
 inference process merges them into status.json. In live mode the inference process sends
-FEEDBACK with each channel's inference-side outcomes (in deadline, late, dropped for age,
-inference errors), which the channel's analysis-rate control reads (MUST-08 AC3).
+FEEDBACK with each channel's inference-side outcomes (``counters.FEEDBACK_FIELDS``: in deadline, late,
+dropped for age, inference errors, late because of B-frames), which the channel's analysis-rate control
+reads (MUST-08 AC3).
 
 Life cycle:
 
@@ -142,14 +143,25 @@ def run(spec: dict) -> int:
     stop_drain_s = float(spec.get("stop_drain_s", _STOP_DRAIN_S))
 
     stop = threading.Event()
-    terminated = threading.Event()  # SIGTERM came (``stop`` is also set when the worker leaves by itself)
-    terminated_at: list[float] = []  # time.monotonic() of the first SIGTERM
+    terminated_at: list[float] = []  # time.monotonic() of the first SIGTERM (``stop`` is also set when the worker
+    # leaves by itself)
+    leaving = False
 
     def on_sigterm(*_) -> None:
+        nonlocal leaving
         if not terminated_at:
             terminated_at.append(time.monotonic())
-        terminated.set()
-        stop.set()
+        # Once only, and this thread never calls stop.wait(): inside either it holds the event's lock, and a signal
+        # that comes then would wait for that lock for ever (as in cli._run_pipeline)
+        if not leaving:
+            leaving = True
+            stop.set()
+
+    def stopped_within(seconds: float) -> bool:
+        end = time.monotonic() + seconds
+        while not stop.is_set() and time.monotonic() < end:
+            time.sleep(min(0.05, seconds))
+        return stop.is_set()
 
     signal.signal(signal.SIGTERM, on_sigterm)
 
@@ -202,7 +214,7 @@ def run(spec: dict) -> int:
         producer.send_report(payload)
 
     def wait_all() -> bool:  # the shutdown drain must hand every frame to the engine (see _drain)
-        return files_ended and not terminated.is_set() and os.getppid() == parent_pid
+        return files_ended and not terminated_at and os.getppid() == parent_pid
 
     def stop_deadline() -> float | None:  # after a SIGTERM: leave before the supervisor's SIGKILL
         return terminated_at[0] + stop_drain_s if terminated_at else None
@@ -236,7 +248,7 @@ def run(spec: dict) -> int:
             r.start()
         log.info("worker %d (pid %d, generation %d): %d channel(s) %s", worker_id, os.getpid(), producer.generation,
                  len(runners), ", ".join(f"{r.cfg.id}@{r.next_seq}" for r in runners))
-        while not stop.wait(interval):
+        while not stopped_within(interval):
             report()
             if all(r.finished.is_set() for r in runners) and not linger:
                 files_ended = not live
@@ -248,10 +260,12 @@ def run(spec: dict) -> int:
         log.error("worker %d failed: %s", worker_id, safe_exc(exc))
         code = EXIT_ERROR
     finally:
+        leaving = True  # from here on the handler leaves the event alone
         stop.set()
         deadline = time.monotonic() + _JOIN_S
         for r in runners:
-            r.join(timeout=max(0.1, deadline - time.monotonic()))
+            if r.is_alive():  # (not one that could not be started)
+                r.join(timeout=max(0.1, deadline - time.monotonic()))
         if bridge is not None:
             try:  # the last media results travel before the final report and the BYE
                 bridge.close()

@@ -250,17 +250,18 @@ class _Client(threading.Thread):
 
     def _stream(self) -> None:
         t0 = time.monotonic()
-        dts0 = None
+        first = newest = None
         media = self.server.media
         for au in media.access_units():
             if self._closed.is_set():
                 return
-            if dts0 is None:
-                dts0 = au.dts_s
+            newest = au.pts_s if newest is None else max(newest, au.pts_s)
+            due_s = newest if self.server.at_once else au.dts_s
+            first = due_s if first is None else first
             while self.server.paused_until > time.monotonic() and not self._closed.is_set():
                 time.sleep(0.05)
                 t0 += 0.05  # a hung camera resumes later rather than bursting
-            due = t0 + (au.dts_s - dts0)
+            due = t0 + (due_s - first)
             delay = due - time.monotonic()
             if delay > 0:
                 time.sleep(delay)
@@ -279,10 +280,16 @@ class _Client(threading.Thread):
 
 
 class SimCamera:
-    """RTSP camera simulator bound to 127.0.0.1:port."""
+    """RTSP camera simulator bound to 127.0.0.1:port.
 
-    def __init__(self, file: str, port: int = 0, user: str | None = None, password: str | None = None) -> None:
+    It sends the pictures evenly. ``at_once``: each when it has been taken, and B-frames together with the
+    later picture that they need, as a camera does that encodes faster than it takes pictures.
+    """
+
+    def __init__(self, file: str, port: int = 0, user: str | None = None, password: str | None = None,
+                 at_once: bool = False) -> None:
         self.media = _Media(str(file))
+        self.at_once = at_once
         self.port = port
         self.user = user
         self.password = password

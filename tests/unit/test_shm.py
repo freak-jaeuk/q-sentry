@@ -43,7 +43,7 @@ def make_meta(channel_idx: int, seq: int, channel_id: str | None = None, shape=S
         channel_id=channel_id or f"cam{channel_idx:02d}", channel_idx=channel_idx, seq=seq, pts=seq * 3600 - 7,
         pts_s=seq * 0.2 + 1 / 3, t_recv_ns=t, t_capture_ns=t - 12_345,
         capture_source="recv" if seq % 3 else "rtcp_sr", t_sampled_ns=t + 777, resize=resize,
-        keyframe=seq % 10 == 0,
+        keyframe=seq % 10 == 0, reorder_ns=seq % 4 * 40_000_000,
     )
 
 
@@ -123,11 +123,14 @@ class NamingAndCodecTests(ShmCase):
         with self.assertRaises(ValueError):
             segment_name(self.instance, -1, 1)
 
+    def test_another_record_needs_another_protocol_number(self):
+        self.assertEqual((shm_mod.PROTOCOL_VERSION, shm_mod._PUBLISH_FMT.size), (5, 125))
+
     def test_codec_round_trip_is_exact(self):
         codec = shm_mod._PublishCodec()
         cases = [make_meta(0, 0), make_meta(1, 7), make_meta(3, 123456, channel_id="카메라-1"),
                  dataclasses.replace(make_meta(2, 5), seq=2**62, pts=-(2**63), pts_s=-0.0, t_recv_ns=2**63 - 1,
-                                     t_capture_ns=-(2**63), t_sampled_ns=0)]
+                                     t_capture_ns=-(2**63), t_sampled_ns=0, reorder_ns=2**62)]
         for i, meta in enumerate(cases):
             msg = codec.encode(i, meta, 1000 + i, 42)
             slot, out, count, t_pub = codec.decode(msg)

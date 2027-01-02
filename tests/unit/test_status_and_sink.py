@@ -2,7 +2,9 @@
 results sink (rotation, retention, disk full, lineage) and the small ingest helpers behind them
 (rate controller, GOP meter, ingest-lag estimator)."""
 
+import itertools
 import json
+import random
 import tempfile
 import time
 import unittest
@@ -12,7 +14,7 @@ from unittest import mock
 from tests import ROOT  # noqa: F401  (sets sys.path)
 from qsentry.common.clock import LiveClock, VideoClock
 from qsentry.common.types import Detections, InferResult, ResizeInfo, ResizeMode, ResultStatus, SampleMeta
-from qsentry.ingest.sampler import AnalysisRateController
+from qsentry.ingest.sampler import AnalysisRateController, PtsGridSampler
 from qsentry.ingest.source import GopMeter, LagEstimator
 from qsentry.metrics.counters import ChannelCounters, CounterRegistry
 from qsentry.sink.jsonl import JsonlSink
@@ -204,6 +206,38 @@ class RateControllerTests(unittest.TestCase):
         self.assertLessEqual(max(gaps), 2)
         rc.level, rc._acc = 2, 0.0
         self.assertEqual(sum(rc.keep() for _ in range(50)), 20)
+
+    def test_a_camera_in_a_hurry(self):
+        # Its samples come up to 4 times as often: at most 1.5 times the base rate is analysed, after a second's worth at
+        # once. Between two of them there are at most 3 intervals of the grid, as at the lowest level: the rules reckon
+        # with that (see the check of their gaps in the config). Those that come as usual are none of that
+        for (base_fps, level), times in itertools.product(((5.0, 0), (5.0, 1), (5.0, 2), (0.5, 0)), (1.2, 2, 3, 4)):
+            with self.subTest(base_fps=base_fps, level=level, times=times):
+                rc = AnalysisRateController(base_fps)
+                rc.level = level
+                self.assertEqual(sum(rc.keep() for _ in range(100)), 100 * rc.fps / base_fps)
+                each = 1 / (base_fps * times)
+                kept = [i for i in range(round(100 / each)) if rc.keep(1000.0 + i * each)]
+                self.assertAlmostEqual(len(kept), min(times * 100 * rc.fps, max(2.0, base_fps) + 1.5 * 100 * base_fps), delta=2)
+                self.assertLessEqual(max(b - a for a, b in zip(kept, kept[1:])), 3)
+                self.assertLessEqual(sum(rc.keep(5000.0) for _ in range(100)), max(2.0, base_fps) + 34)  # after a pause
+                self.assertAlmostEqual(sum(rc.keep() for _ in range(100)), 100 * rc.fps / base_fps, delta=1)
+
+    def test_a_hurry_with_uneven_samples(self):
+        # The number of pictures does not fit the grid, a read takes long now and then and the next samples come together, or
+        # the level changes. There are no more than 3 intervals between two that are analysed all the same, nor more in a second
+        for fps, levels, times, busy in itertools.product((6, 7, 12.5, 25), ((0,), (1,), (2,), (0, 1, 2, 1)), (2, 3, 4), (False, True)):
+            with self.subTest(fps=fps, levels=levels, times=times, busy=busy):
+                rng, rc, grid, now, samples, kept = random.Random(1), AnalysisRateController(5.0), PtsGridSampler(), 0.0, 0, []
+                for i in range(round(600 * fps)):
+                    now = max(now, i / fps / times) + (rng.uniform(0.02, 0.2) if busy and rng.random() < 0.05 else 0.0)
+                    if grid.offer(i / fps):
+                        samples += 1
+                        rc.level = levels[samples // 50 % len(levels)]
+                        if rc.keep(now):
+                            kept.append(samples)
+                self.assertLessEqual(max(b - a for a, b in zip(kept, kept[1:])), 3)
+                self.assertLessEqual(len(kept), 5 + 1.5 * 5 * now + 2)
 
 
 class IngestHelperTests(unittest.TestCase):

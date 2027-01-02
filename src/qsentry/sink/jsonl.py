@@ -23,7 +23,8 @@ With tracking on, ``ok`` lines add (``qsentry.track.records``)::
 Live mode adds ``t_recv`` (UTC ISO-8601, receive time; capture time is estimated from it,
 ``capture_src`` says how). With ``include_perf`` it adds ``perf`` (age at inference start,
 inference time, result latency, tracker CPU time and, for channels with rules, rule engine CPU
-time, all in ms). Video-clock mode leaves out
+time, all in ms; ``reorder_ms``, only when it is not 0: the part of age and latency that the
+B-frames cost, ``SampleMeta.reorder_ns``, which the age limit leaves out). Video-clock mode leaves out
 wall-clock and perf fields, so two runs over the same input give the same line sequence for
 every channel. Lines of different channels interleave in completion order, so compare runs per
 channel (or after sorting the lines), not as whole files.
@@ -649,6 +650,8 @@ class JsonlSink:
                     "infer_ms": round((r.t_infer_end_ns - r.t_infer_start_ns) / 1e6, 2),
                     "latency_ms": round((r.t_emit_ns - m.t_recv_ns) / 1e6, 2),
                 }
+                if m.reorder_ns:
+                    rec["perf"]["reorder_ms"] = round(m.reorder_ns / 1e6, 2)
                 if r.track is not None:
                     rec["perf"]["track_ms"] = round(r.track.cpu_ms, 3)
                 if r.rules_ms is not None:

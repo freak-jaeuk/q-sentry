@@ -205,7 +205,7 @@ class TrackerConfig:
         allowed = {f.name for f in fields(cls)}
         unknown = set(values) - allowed
         if unknown:
-            raise ValueError(f"unknown key(s) in tracker: {sorted(unknown)}")
+            raise ValueError(f"unknown key(s) in tracker: {sorted(map(str, unknown))}")
         return cls(**values)
 
     def as_dict(self) -> dict[str, Any]:

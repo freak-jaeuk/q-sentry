@@ -108,6 +108,11 @@ class SampleMeta:
     ``capture_source`` ``"pts"`` (design 3장: everything written there derives from PTS;
     ``t_recv_ns`` stays the DTS-driven receive clock and is used for latency only).
 
+    ``reorder_ns`` (live mode): the part of the time since ``t_recv_ns`` that the B-frames cost. Some pictures come out
+    of the decoder only with a later packet, so they waited for the camera and not for this program; and where a
+    camera sends several at once, by the DTS, which ``t_recv_ns`` follows, all but the last look late. Latency and
+    frame age are recorded with that time; whether a sample is too old or the host too slow is judged without it.
+
     The fields travel between processes in the shared-memory PUBLISH record
     (``transport.shm.CODEC_FIELDS``, pinned by a unit test): a new field needs the codec to carry it.
     The packet ring's timeline generation of a sample is therefore not a field here; the channel
@@ -125,6 +130,7 @@ class SampleMeta:
     t_sampled_ns: int
     resize: ResizeInfo
     keyframe: bool = False
+    reorder_ns: int = 0
 
 
 @dataclass(slots=True)

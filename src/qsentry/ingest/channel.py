@@ -87,7 +87,7 @@ _UNDECODED_PACKETS = 100  # so many of them, is connected again: its codec may h
 _NO_PICTURE_NS = 300_000_000_000  # the same for a connection that has given none yet: it may have to wait for a
 # keyframe, or for all of some 250 strips when the camera sends only a strip of one with every picture
 _GOP_GUESS_S = 2.0  # ring sizing for media until the GOP is measured (typical CCTV sub-stream GOP)
-_SEEN_KEYFRAMES = 1024  # of an HLS camera, remembered over connections: each starts three segments back
+_SEEN_KEYFRAMES = 4096  # of an HLS camera, remembered over connections: three segments of 20 s with 60 of them a second
 
 
 class ChannelRunner(threading.Thread):
@@ -144,6 +144,8 @@ class ChannelRunner(threading.Thread):
         self._selftest_published = False
         self._segment_timed = False
         self._last_sync_ns = 0
+        self._came_ns = 0  # when the last packet came: read time less the time by which ingest is behind
+        self._hurried = False  # the last packet was handed on faster than usual
         counters.base_fps = base_fps
         counters.analysis_fps = base_fps
         counters.skip_nonref = bool(cfg.skip_nonref)
@@ -304,6 +306,8 @@ class ChannelRunner(threading.Thread):
                                      seen=self._seen):
                 pkt = item.packet
                 last_recv = item.t_recv_ns
+                self._came_ns = last_recv + item.early_ns
+                self._hurried = item.hurried
                 n_packets += 1
                 c.packets += 1
                 if pkt.is_corrupt:
@@ -451,7 +455,7 @@ class ChannelRunner(threading.Thread):
             return
         c = self.counters
         outcomes = c.in_deadline + c.late + c.dropped_age + c.dropped_no_slot + c.infer_errors
-        missed = c.late + c.dropped_age + c.dropped_no_slot
+        missed = c.late - c.late_b_frames + c.dropped_age + c.dropped_no_slot  # (a lower rate does not help those)
         change = self.rate.update(now_ns / 1e9, outcomes, missed)
         if change:
             c.analysis_fps = self.rate.fps
@@ -487,8 +491,9 @@ class ChannelRunner(threading.Thread):
         now_mono = time.monotonic_ns()
         c.last_sample_ns = now_mono
         t_recv, generation = recv_by_pts.pop(frame.pts, None) or (fallback_recv_ns, self.ring.generation)
-        if self.rate is not None and not self.rate.keep():
-            c.dropped_rate += 1  # not analysed at the reduced rate (MUST-08 AC3); no sequence number
+        reorder_ns = max(0, self._came_ns - t_recv) if self.clock.live else 0  # (it came out with the last packet)
+        if self.rate is not None and not self.rate.keep(now_mono / 1e9 if self._hurried else None):
+            c.dropped_rate += 1  # not analysed at the reduced rate (MUST-08 AC3), or in a hurry; no sequence number
             return
         seq = self._seq
         self._seq += 1
@@ -513,7 +518,7 @@ class ChannelRunner(threading.Thread):
             c.dropped_no_slot += 1
             c.last_degrade_ns = now_mono
             info = self.resizer.geometry(frame.width, frame.height)
-            self.transport.publish_drop(self._meta(seq, frame, pts_s, offset_ticks, t_recv, info))
+            self.transport.publish_drop(self._meta(seq, frame, pts_s, offset_ticks, t_recv, reorder_ns, info))
             return
         try:
             info = self.resizer.resize_into(frame, lease.array)
@@ -523,7 +528,7 @@ class ChannelRunner(threading.Thread):
             c.resize_errors += 1
             c.last_error = safe_exc(exc)
             return
-        if self.transport.publish(lease, self._meta(seq, frame, pts_s, offset_ticks, t_recv, info)) is False:
+        if self.transport.publish(lease, self._meta(seq, frame, pts_s, offset_ticks, t_recv, reorder_ns, info)) is False:
             c.dropped_transport += 1  # lost between processes; the consumer sees a sequence gap
             c.last_degrade_ns = now_mono
 
@@ -532,7 +537,7 @@ class ChannelRunner(threading.Thread):
         """The sequence number the next analysed sample takes."""
         return self._seq
 
-    def _meta(self, seq: int, frame, pts_s: float, offset_ticks: int, t_recv: int, info) -> SampleMeta:
+    def _meta(self, seq: int, frame, pts_s: float, offset_ticks: int, t_recv: int, reorder_ns: int, info) -> SampleMeta:
         if self.clock.live:  # receive time until RTCP sender reports are mapped (SHOULD-10)
             t_capture, capture_source = t_recv, "recv"
         else:  # video-clock mode: the PTS, like the schedules (K03); t_recv follows the DTS
@@ -549,4 +554,5 @@ class ChannelRunner(threading.Thread):
             t_sampled_ns=self.clock.now_ns(),
             resize=info,
             keyframe=bool(frame.key_frame),
+            reorder_ns=reorder_ns,
         )

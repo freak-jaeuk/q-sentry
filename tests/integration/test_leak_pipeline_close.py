@@ -24,6 +24,7 @@ from unittest import mock
 from tests import ROOT
 from tests.integration.helpers import CLIPS, MANIFEST, wait_until
 from qsentry import app as app_module
+from qsentry import cli
 from qsentry.app import Pipeline
 from qsentry.common.config import ConfigError, parse_config
 from qsentry.events.log import EventLog
@@ -53,6 +54,7 @@ class StopClosesTheDetectorTests(unittest.TestCase):
     def run_and_drop(self, workers: int) -> None:
         with tempfile.TemporaryDirectory(prefix="qsleak") as d:
             p = Pipeline(parse_config(raw_config(Path(d) / "out", workers), base_dir=ROOT))
+            compiled = weakref.ref(p.detector.compiled)
             p.start()
             try:
                 p.wait(120)
@@ -60,6 +62,7 @@ class StopClosesTheDetectorTests(unittest.TestCase):
                 with self.assertLogs("qsentry.app", "INFO") as logs:
                     p.stop()
             det = p.detector
+            self.assertIsNone(compiled(), "something else holds the compiled model after stop()")
             self.assertIsNone(det._queue, "the request queue is still held after stop()")
             self.assertIsNone(det.compiled, "the compiled model is still held after stop()")
             self.assertEqual(logs.records[-1].getMessage(), "pipeline stopped")  # still the last line
@@ -75,6 +78,79 @@ class StopClosesTheDetectorTests(unittest.TestCase):
 
     def test_multi_process(self):
         self.run_and_drop(1)
+
+    def test_a_submit_thread_that_does_not_end_keeps_the_detector_open(self):
+        # It may be inside a request call or about to start one: stop() says so once and leaves the detector alone
+        stuck, release = threading.Event(), threading.Event()
+        real_submit, real_stop = app_module.OpenVINODetector.submit, app_module.InferEngine.stop
+
+        def submit(det, *args):
+            stuck.set()
+            release.wait(120)
+            real_submit(det, *args)
+
+        with tempfile.TemporaryDirectory(prefix="qsleak") as d, \
+                mock.patch.object(app_module.OpenVINODetector, "submit", submit), \
+                mock.patch.object(app_module.InferEngine, "stop", lambda engine: real_stop(engine, 0.5)):  # else 30 s
+            p = Pipeline(parse_config(raw_config(Path(d) / "out"), base_dir=ROOT))
+            p.start()
+            try:
+                self.assertTrue(stuck.wait(60))
+                with self.assertLogs("qsentry.app", "WARNING") as logs:
+                    p.stop()
+                self.assertTrue(p.engine.submit_alive)  # precondition
+                self.assertFalse(p.detector._closed, "stop() closed the detector under a running submit thread")
+                self.assertEqual(sum("submit thread is still running" in x for x in logs.output), 1, logs.output)
+            finally:
+                release.set()
+                p.engine._submit_thread.join(60)
+                p.detector.close()
+
+
+class FailedStartTests(unittest.TestCase):
+    """``run`` when a thread cannot be started ("can't start new thread": ``ulimit -u``, a container's or a
+    service's limit of tasks): the caller gets that error, and everything that did start is stopped and closed."""
+
+    def start_fails_at(self, name: str, workers: int, mode: str = "video") -> None:
+        made, real_pipeline, real_start = [], app_module.Pipeline, threading.Thread.start
+
+        def make(cfg):
+            made.append(real_pipeline(cfg))
+            return made[0]
+
+        def start(thread):
+            if thread.name == name:
+                raise RuntimeError("can't start new thread")
+            real_start(thread)
+
+        with tempfile.TemporaryDirectory(prefix="qsleak") as d:
+            out = Path(d) / "out"
+            raw = raw_config(out, workers, rules=True)
+            raw["output"]["status_interval_s"], raw["pipeline"]["mode"] = 5, mode
+            if mode == "live":
+                del raw["channels"][0]["pacing"]  # (asap is for the video clock)
+            before = set(threading.enumerate())
+            with mock.patch.object(app_module, "Pipeline", make), mock.patch.object(threading.Thread, "start", start), \
+                    self.assertNoLogs("qsentry.app", "WARNING"), \
+                    self.assertRaisesRegex(RuntimeError, "can't start new thread"):  # was: cannot join thread ...
+                cli._run_pipeline(parse_config(raw, base_dir=ROOT), None)
+            left = [t.name for t in threading.enumerate() if t not in before and not t.name.startswith("Dummy")]
+            self.assertEqual(left, [], "threads left running")
+            self.assertIsNone(made[0].detector._queue, "the detector was not closed")
+            self.assertEqual(made[0].workers.alive_pids() if workers else [], [], "worker processes left running")
+            self.assertTrue((out / "status.json").is_file(), "no final status.json")
+            self.assertFalse(os.path.lexists(out / "run"), "the run folder was left")
+
+    def test_single_process(self):
+        for name in ("infer-submit", "infer-emit", "media", "media-retention", "ingest-cam0", "status"):
+            for mode in ("video", "live"):
+                with self.subTest(thread=name, mode=mode):
+                    self.start_fails_at(name, 0, mode)
+
+    def test_multi_process(self):
+        for name in ("infer-submit", "infer-emit", "media-retention", "ingest-supervisor", "status"):
+            with self.subTest(thread=name):
+                self.start_fails_at(name, 1)
 
 
 class FailedBuildClosesTheDetectorTests(unittest.TestCase):

@@ -7,7 +7,9 @@ Example::
       sample_fps: 5
       frame_age_drop_ms: 300
       result_deadline_ms: 200
-      overload_step_down: true   # live mode: analysis fps 5 -> 3 -> 2 under sustained overload
+      overload_step_down: true   # live mode: analysis fps 5 -> 3 -> 2 under sustained overload, and at most 1.5 x
+                                 # sample_fps of a camera that is caught up with or whose timestamps run too fast
+                                 # (never an RTSP one)
       ingest_workers: 0     # 0 = one process; N = N ingest worker processes over shared memory
       instance_id: ""       # multi-process: shared-memory instance name ("" = derived from run_dir)
       run_dir: ""           # multi-process: socket and lock directory ("" = <output.dir>/run)
@@ -165,7 +167,8 @@ class PipelineConfig:
     frame_age_drop_ms: float = 300.0
     result_deadline_ms: float = 200.0
     transport_slots: int = 0  # 0 = automatic (4 per channel, at least 16; per worker in multi-process mode)
-    overload_step_down: bool = True  # live mode only: analysis fps 5 -> 3 -> 2 (MUST-08 AC3)
+    overload_step_down: bool = True  # live mode only: analysis fps 5 -> 3 -> 2 (MUST-08 AC3), and the limit of
+    # 1.5 x sample_fps for a camera in a hurry, never an RTSP one (see AnalysisRateController)
     # Multi-process layout (analysis 6.1): 0 runs ingest as threads of this process; N > 0 starts N
     # ingest worker processes that hand frames over through shared memory.
     ingest_workers: int = 0
@@ -439,7 +442,7 @@ def _build(cls, values: dict, where: str):
     allowed = set(cls.__dataclass_fields__)
     unknown = set(values) - allowed
     if unknown:
-        raise ConfigError(f"unknown key(s) in {where}: {sorted(unknown)}")
+        raise ConfigError(f"unknown key(s) in {where}: {sorted(map(str, unknown))}")
     hints = typing.get_type_hints(cls)  # config.py uses postponed annotations
     for key, value in values.items():
         hint = hints.get(key)
@@ -473,7 +476,7 @@ def parse_config(raw: dict[str, Any], base_dir: Path | str = ".") -> AppConfig:
         raise ConfigError("configuration root must be a mapping")
     unknown = set(raw) - {"pipeline", "model", "output", "rtsp", "channels", "tracker", "schedules", "events", "media"}
     if unknown:
-        raise ConfigError(f"unknown top-level key(s): {sorted(unknown)}")
+        raise ConfigError(f"unknown top-level key(s): {sorted(map(str, unknown))}")
 
     pipeline = _build(PipelineConfig, _section(raw, "pipeline"), "pipeline")
     model = _build(ModelConfig, _section(raw, "model"), "model")

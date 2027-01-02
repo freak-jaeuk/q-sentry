@@ -402,9 +402,9 @@ class RtspFaultTests(unittest.TestCase):
             return c.packets - c.pre_keyframe_packets - c.frames_decoded
 
         def scenario(runner, c):
-            self.assertTrue(wait_until(lambda: c.samples >= 10, 20))
+            self.assertTrue(wait_until(lambda: c.samples >= 10 and gap(c) > 0, 20))  # it streams: the decoder holds frames
             # After the read error no packet arrives until the camera resumes: with the held frames flushed, E - D is 0
-            flushed = hang_camera(cam, lambda: c.read_errors >= 1 and gap(c) == 0, 30)
+            flushed = hang_camera(cam, c, 30, lambda: gap(c) == 0)
             self.assertTrue(flushed, f"no read timeout or no flush: read_errors={c.read_errors} E-D={gap(c)}")
             before = c.samples
             self.assertTrue(wait_until(lambda: c.reconnects >= 1 and c.samples >= before + 10, 25), "no recovery")
@@ -422,7 +422,7 @@ class RtspFaultTests(unittest.TestCase):
 
         def scenario(runner, c):
             self.assertTrue(wait_until(lambda: c.packets >= 10, 15), f"not streaming: {c.last_error}")
-            self.assertTrue(hang_camera(cam, lambda: c.read_errors >= 1, 30), "read timeout did not fire")
+            self.assertTrue(hang_camera(cam, c, 30), "read timeout did not fire")
 
         runner = self.run_camera(cam, scenario, rtsp=RtspConfig(timeout_s=1, backoff_initial_s=0.3, backoff_max_s=1))
         last_error = runner.counters.last_error or ""
@@ -438,7 +438,7 @@ class RtspFaultTests(unittest.TestCase):
 
         def scenario(runner, c):
             self.assertTrue(wait_until(lambda: c.packets >= 10, 15), f"not streaming: {c.last_error}")
-            self.assertTrue(hang_camera(cam, lambda: c.read_errors >= 1, 30), "read timeout did not fire")
+            self.assertTrue(hang_camera(cam, c, 30), "read timeout did not fire")
 
         with mock.patch.object(cam, "url", lambda path: url):
             runner = self.run_camera(cam, scenario,

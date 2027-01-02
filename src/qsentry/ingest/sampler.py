@@ -125,13 +125,21 @@ class AnalysisRateController:
     count as ``dropped_rate``.
 
     Every ``window_s`` the channel runner reports cumulative outcome counts. If at least
-    ``down_ratio`` of the samples analysed in the window missed (late, dropped for age or for lack
-    of a slot), the rate steps one level down; the next judgement uses a fresh window. If at most
+    ``down_ratio`` of the samples analysed in the window missed (late, unless only because of B-frames,
+    dropped for age or for lack of a slot), the rate steps one level down; the next judgement uses a fresh window. If at most
     ``up_ratio`` missed in ``up_windows`` consecutive windows, it steps one level up. Windows
     with fewer than ``min_samples`` outcomes are not judged. All values are proposals.
+
+    The grid is one of media time. Of a camera that is caught up with (``PacketItem.hurried``: its timestamps run
+    too fast, or it began with much older video) up to four times as many samples come as of another. The other
+    cameras would pay for them: after a second's worth at once, at most ``HURRIED`` times the base rate is
+    analysed in a second, and the rest counts as ``dropped_rate`` too. But never more than two samples in a row are
+    left out, however unevenly they come: the lowest level leaves out as many, and with larger gaps the rules could
+    miss what they look for.
     """
 
     LEVELS = (1.0, 0.6, 0.4)
+    HURRIED = 1.5
 
     def __init__(self, base_fps: float, window_s: float = 10.0, down_ratio: float = 0.2, up_ratio: float = 0.02,
                  up_windows: int = 3, min_samples: int = 10) -> None:
@@ -145,6 +153,8 @@ class AnalysisRateController:
         self.steps_down = 0
         self.steps_up = 0
         self._acc = 0.0
+        self._quota, self._quota_at = 0.0, -math.inf  # samples in a hurry that may be analysed, and when that was so
+        self._left_out = 0  # samples since the last one that was analysed
         self._window_start: float | None = None
         self._outcomes0 = 0
         self._missed0 = 0
@@ -154,15 +164,24 @@ class AnalysisRateController:
     def fps(self) -> float:
         return self.base_fps * self.LEVELS[self.level]
 
-    def keep(self) -> bool:
-        """For each grid sample: True if it is analysed at the current level."""
-        if self.level == 0:
-            return True
-        self._acc += self.LEVELS[self.level]
-        if self._acc >= 1.0 - 1e-9:
+    def keep(self, hurried_at: float | None = None) -> bool:
+        """For each grid sample: True if it is analysed at the current level. ``hurried_at``: the time (s), for a
+        sample in a hurry."""
+        self._left_out += 1
+        if self.level > 0:
+            self._acc = min(self._acc, 1.0) + self.LEVELS[self.level]
+            if self._acc < 1.0 - 1e-9 and self._left_out < 3:
+                return False
+        if hurried_at is not None:
+            more = (hurried_at - self._quota_at) * self.HURRIED * self.base_fps
+            self._quota, self._quota_at = min(max(2.0, self.base_fps), self._quota + more), hurried_at
+            if self._quota < 1.0 and self._left_out < 3:
+                return False  # the next one instead, whatever the level
+            self._quota -= 1.0
+        if self.level > 0:
             self._acc -= 1.0
-            return True
-        return False
+        self._left_out = 0
+        return True
 
     def update(self, now_s: float, outcomes: int, missed: int) -> int:
         """Feed cumulative counts. Returns +1 after a step down, -1 after a step up, else 0."""

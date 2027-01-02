@@ -5,7 +5,8 @@ Two threads:
 
 * submit thread: receives frames from the transport (holding them back while the emit backlog is
   full, below), notes sequence gaps, waits for a free infer request, then checks the frame age
-  (live mode only, MUST-08 AC3: age = inference start - t_recv), submits the frame and releases
+  (live mode only, MUST-08 AC3: age = inference start - t_recv, less ``reorder_ns``, which the
+  B-frames of a stream cost), submits the frame and releases
   its slot immediately (inputs are copied into the request). Drop records from ingest (no slot)
   become ``dropped_no_slot`` results. A failure while handling one frame becomes an ``error``
   result for that sample; the thread keeps running. A sample whose channel index is outside the
@@ -50,7 +51,7 @@ Holding back stops at ``stop()``, and after the emit thread made no progress for
 backlog is below the bound). ``emit_backlog()`` reports the samples the engine took from the
 transport and has not emitted (held back, in inference, in the result queue, held for order) and
 how long the first taken of them has been waiting: in live mode since its receive time
-(``t_recv_ns``, as for its age and latency), in video-clock mode since it was taken.
+(``t_recv_ns`` + ``reorder_ns``, as for its age), in video-clock mode since it was taken.
 
 Stop: ``stop()`` returns whether the emit thread ended. In video-clock mode it waits for the emit
 thread as long as it emits results (one result may wait up to the media service's 120 s
@@ -61,6 +62,8 @@ engine took from the transport but did not emit (held-back ones included).
 
 The emit time, and so latency and the P (in-deadline) judgement, is taken after tracking, the
 rules and the incident layer: a result is complete when its tracks and its rule decisions are.
+A late result that would have been in time without ``reorder_ns`` counts in ``late_b_frames`` too, and
+is no sign of overload: it neither lowers the analysis rate nor makes the channel ``degraded``.
 
 Rules get the channel clock's wall time for their schedules: the capture time in live mode, and in
 video-clock mode the PTS (anchored at the channel's ``VideoClock`` origin), so that a rerun gives
@@ -173,8 +176,8 @@ class InferEngine:
         self._parked: deque = deque()
         self._backpressure_off = False  # set after an emit stall; cleared once below the bound
         self._stall_done, self._stall_since = 0, None  # emit progress while holding back
-        # (channel index, seq) -> when the sample's wait began (``_take``: live, t_recv_ns on the
-        # channel clock; video-clock, time.monotonic_ns() at take), for every received sample not
+        # (channel index, seq) -> when the sample's wait began (``_take``: live, when the decoder gave it
+        # out, channel clock; video-clock, time.monotonic_ns() at take), for every received sample not
         # emitted yet, in take order (so the first entry is the oldest taken; a repeated key keeps
         # its first time). Submit thread adds, emit thread removes.
         self._taken: dict[tuple[int, int], int] = {}
@@ -212,16 +215,17 @@ class InferEngine:
         only after none was emitted for ``stall_s`` (default ``_EMIT_STALL_S``)."""
         self._stop_submit.set()
         self._emit_room.set()  # held-back samples are handed on now, whatever the backlog
-        self._submit_thread.join(timeout_s)
+        if self._submit_thread.is_alive():  # (neither thread is when ``start`` could not start it)
+            self._submit_thread.join(timeout_s)
         try:
             self.detector.wait_all()
         except Exception as exc:  # the emit thread must still get _STOP
             log.error("waiting for inference at stop failed: %s", safe_exc(exc))
         finally:
             self.detector.results.put(_STOP)
-        if self.live:
+        if self.live and self._emit_thread.is_alive():
             self._emit_thread.join(timeout_s)
-        else:
+        elif self._emit_thread.is_alive():
             self._join_emit(_EMIT_STALL_S if stall_s is None else float(stall_s))
         self._stopped = True
         return not self._emit_thread.is_alive()
@@ -264,8 +268,8 @@ class InferEngine:
 
     def emit_backlog(self) -> tuple[int, float]:
         """(``emit_backlog_depth()``, how long in seconds the first taken of those samples has been
-        waiting; 0.0 when there is none). Live mode: since its receive time (``t_recv_ns``, channel
-        clock), so its wait in the transport queue counts; video-clock mode: since the submit thread
+        waiting; 0.0 when there is none). Live mode: since the decoder gave it out (channel clock), so
+        its wait in the transport queue counts; video-clock mode: since the submit thread
         took it from the transport (monotonic clock). Samples still in the transport queue are not
         in the depth (status ``queue_depth``)."""
         with self._taken_lock:
@@ -373,8 +377,8 @@ class InferEngine:
     def _take(self, item) -> bool:
         """A sample just taken from the transport: False (dropped, counted in ``bad_channel``) for a
         channel index outside the configured channels; otherwise count it in ``received`` and note
-        when its wait began (it gives exactly one result from now on): live mode, its receive time
-        ``t_recv_ns`` on the channel clock (the start of its age and latency, so the transport wait
+        when its wait began (it gives exactly one result from now on): live mode, ``t_recv_ns`` +
+        ``reorder_ns`` on the channel clock (from there its age is judged, so the transport wait
         counts too); video-clock mode, when it was taken (``time.monotonic_ns()``; the PTS clock
         does not measure waiting)."""
         meta = item.meta
@@ -387,7 +391,7 @@ class InferEngine:
             if item.slot is not None:
                 self.transport.release(item.slot)
             return False
-        since = meta.t_recv_ns if self.live else time.monotonic_ns()
+        since = meta.t_recv_ns + meta.reorder_ns if self.live else time.monotonic_ns()
         with self._taken_lock:
             self._taken.setdefault((ch, meta.seq), since)
         self.received += 1
@@ -420,7 +424,8 @@ class InferEngine:
                 self._queue_record(self._result(meta, ResultStatus.DROPPED_NO_SLOT, self.clocks[ch].now_ns()), shed)
                 return
             now = self.clocks[ch].now_ns()
-            if not (shed and now - meta.t_recv_ns > self.age_limit_ns):
+            too_old = meta.t_recv_ns + meta.reorder_ns + self.age_limit_ns
+            if not (shed and now > too_old):
                 # Wait for a free request first: start_async then starts at once, so `now` is the
                 # real inference start of the age rule (MUST-08 AC3) and of perf.age_ms. (A held
                 # sample already past the limit would only be older at that start.)
@@ -428,7 +433,7 @@ class InferEngine:
                 if wait_idle is not None:
                     wait_idle()
                 now = self.clocks[ch].now_ns()
-            if self.live and now - meta.t_recv_ns > self.age_limit_ns:
+            if self.live and now > too_old:
                 self._queue_record(self._result(meta, ResultStatus.DROPPED_AGE, now), shed)
                 return
             self.detector.submit(item.array, meta, now)
@@ -549,7 +554,10 @@ class InferEngine:
                 c.in_deadline += 1
             else:
                 c.late += 1
-                c.last_degrade_ns = time.monotonic_ns()
+                if latency - meta.reorder_ns <= self.deadline_ns:
+                    c.late_b_frames += 1  # only the B-frames made it late: nothing here is behind
+                else:
+                    c.last_degrade_ns = time.monotonic_ns()
         else:
             c.in_deadline += 1
         self.emitted += 1

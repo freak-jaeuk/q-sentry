@@ -539,8 +539,8 @@ class MediaCommandBridge:
 
     def start(self) -> None:
         if not self._started:
+            self._thread.start()  # (this may fail)
             self._started = True
-            self._thread.start()
 
     def on_command(self, cmd: Any) -> None:
         """Producer connection thread: parse and queue, never block. Raising answers the command

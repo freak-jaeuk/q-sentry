@@ -573,11 +573,12 @@ class Pipeline:
 
     def stop(self) -> None:
         """Stop everything (order in the module docstring); always closes the results, candidates
-        and events files and writes the final status.json."""
+        and events files and writes the final status.json. Also after a ``start`` that could not start
+        all its threads ("can't start new thread"): such a thread is not alive, and ``join`` would raise."""
         self.stop_event.set()
-        if self._status_thread is not None:
+        if self._status_thread is not None and self._status_thread.is_alive():
             self._status_thread.join(timeout=10)  # never two writers of status.json at once
-        if self._supervisor_thread is not None:
+        if self._supervisor_thread is not None and self._supervisor_thread.is_alive():
             self._supervisor_thread.join(timeout=10)
         try:
             if self.workers is not None:
@@ -591,7 +592,8 @@ class Pipeline:
                 self.workers.finalize()
             else:
                 for runner in self.runners:
-                    runner.join(timeout=15)
+                    if runner.is_alive():
+                        runner.join(timeout=15)
                 self._stop_engine()
                 if self.media is not None:
                     self._close_media()
@@ -601,7 +603,7 @@ class Pipeline:
                 except Exception as exc:  # pragma: no cover - stop() logs its own problems
                     log.error("stopping the incident layer failed: %s", safe_exc(exc))
         finally:
-            if self._retention_thread is not None:
+            if self._retention_thread is not None and self._retention_thread.is_alive():
                 self._retention_thread.join(timeout=10)
             try:
                 if self.event_log is not None:

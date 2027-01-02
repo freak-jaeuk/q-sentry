@@ -12,8 +12,13 @@ KPI-01 counters per channel c:
   receipt. "No loss" requires P = S. Every other sample ends in exactly one of ``late``
   (processed after 200 ms), ``dropped_age`` (older than 300 ms, not inferred),
   ``dropped_no_slot`` (no transport slot), ``dropped_rate`` (not analysed at a reduced analysis
-  rate, MUST-08 AC3), ``infer_errors``, ``resize_errors`` or ``dropped_transport`` (lost between
-  an ingest worker and the inference process, multi-process mode only).
+  rate, MUST-08 AC3, or beyond 1.5 times ``sample_fps`` while the pictures of a camera are handed
+  on faster than usual), ``infer_errors``, ``resize_errors`` or ``dropped_transport``
+  (lost between an ingest worker and the inference process, multi-process mode only).
+* ``late_b_frames``: those of ``late`` that would have been in time without the time that the
+  B-frames cost (``SampleMeta.reorder_ns``). A stream with B-frames sends some pictures
+  after others that are shown later, and the decoder has to wait for them. ``dropped_age`` does not
+  count that time either: such a sample is analysed, and is ``late``.
 
 Writers: each counter has a single writer thread, either the channel's ingest thread or the
 inference emit thread, so plain integer updates under the GIL are sufficient. ``last_error`` is
@@ -33,8 +38,8 @@ Multi-process mode (``pipeline.ingest_workers`` > 0): the ingest-owned fields li
 process. The worker sends ``ingest_report()`` in its REPORT; the inference process copies it into
 its own counters with ``apply_ingest`` (the supervisor thread is then the single writer of those
 fields there), adding the totals of earlier processes of a restarted worker. In the other
-direction the inference process sends ``in_deadline``, ``late``, ``dropped_age`` and
-``infer_errors`` back (``FEEDBACK_FIELDS``), which the worker's analysis-rate control reads.
+direction the inference process sends ``in_deadline``, ``late``, ``dropped_age``, ``infer_errors``
+and ``late_b_frames`` back (``FEEDBACK_FIELDS``), which the worker's analysis-rate control reads.
 
 Analysis state (MUST-08 AC1, '정상 / 저하 / 분석 중단 / 일시정지'), each judged over a 10 s window:
 
@@ -45,8 +50,8 @@ Analysis state (MUST-08 AC1, '정상 / 저하 / 분석 중단 / 일시정지'), 
   nor the first seconds after a reconnect read as stopped;
 * ``paused``: the channel's rules are paused (MUST-04 AC7: PTZ moving, preset left, tamper, an
   operator); detection and tracking go on, no rule fires;
-* ``degraded``: within the last 10 s a sample missed (late, dropped for age or for lack of a
-  slot), inference or the rule engine failed, decoding failed or concealed corruption, the
+* ``degraded``: within the last 10 s a sample missed (late, unless ``late_b_frames``, dropped for age or
+  for lack of a slot), inference or the rule engine failed, decoding failed or concealed corruption, the
   decoder self-test failed, the ingest lag exceeded the frame-age limit, or a result or event
   writer stalled; or the analysis rate is lowered;
 * ``normal`` otherwise.
@@ -68,15 +73,17 @@ _COUNTERS = (
     "connect_failures", "reconnects", "crashes", "discontinuities", "skipped_grid_points", "no_pts",
     "no_pts_leading", "pre_keyframe_packets", "infer_errors", "resize_errors", "ring_overflow_evictions",
     "ring_forced_evictions", "ring_timeline_resets", "dropped_transport", "seq_gaps", "rules_errors",
+    "late_b_frames",
 )
 # Counters written by the inference process (emit thread); all others by the channel's ingest thread.
-INFER_COUNTERS = ("in_deadline", "late", "dropped_age", "infer_errors", "seq_gaps", "rules_errors")
+INFER_COUNTERS = ("in_deadline", "late", "dropped_age", "infer_errors", "seq_gaps", "rules_errors",
+                  "late_b_frames")
 INGEST_COUNTERS = tuple(name for name in _COUNTERS if name not in INFER_COUNTERS)
 # Ingest-owned state a worker reports besides its counters (multi-process mode).
 INGEST_STATE = ("status", "last_error", "probe", "decoder_selftest", "skip_nonref", "base_fps", "analysis_fps",
                 "ring_keyframe_in_window", "last_sample_ns", "last_degrade_ns", "ring_seconds")
 # Inference-side outcomes the analysis-rate control of a worker's channel needs (FEEDBACK).
-FEEDBACK_FIELDS = ("in_deadline", "late", "dropped_age", "infer_errors")
+FEEDBACK_FIELDS = ("in_deadline", "late", "dropped_age", "infer_errors", "late_b_frames")
 
 ANALYSIS_STATES = ("normal", "degraded", "stopped", "paused")
 _STATE_WINDOW_NS = 10_000_000_000
@@ -212,6 +219,7 @@ class ChannelCounters:
     base_fps: float = 5.0
     analysis_fps: float = 5.0
     rules_errors: int = 0  # rule engine failures on this channel's samples (emit thread)
+    late_b_frames: int = 0  # those of `late` that only the B-frames made late (emit thread)
     last_degrade_ns: int = 0  # time.monotonic_ns() of the latest degradation event
     last_sample_ns: int = 0  # time.monotonic_ns() of the latest grid sample
     remote_degrade_ns: int = 0  # multi-process mode: the ingest worker's last_degrade_ns
